@@ -771,6 +771,14 @@ VM's walk.
   code of #239 stays: the precedence, the walk's renewal and the bake timeout do not depend on these regions, and their
   rates are kept for a later grant.
 
+- 2026-11-28 (CI-opt): **N4D's code before its placements.** N4D joins between C4D and C3D (the placements and why are
+  their own change), so the launcher first learns its rates (the Cloud Billing catalog, memory per GiB) and its
+  memory (2 GiB a vCPU). Each placement adds up to 15 min of smoke to the bake, and five more make thirteen: the GCE
+  share of the bake's timeout reaches 255 min, past the 4 h after which a bake's VMs and check runners are swept as
+  stale (`STALE_MS`, whose check runners are aged from the bake's start). It is 6 h now, which holds nineteen
+  placements; a VM a bake leaves behind costs two more hours at most. Nothing else in the walk, the room, the bake or
+  `boot-sample` names a family or assumes two.
+
 ## Surprises & Discoveries
 
 - 2026-10-21 (CI-opt): the first version of this spec and the owner's first standby question assumed a pool hop for

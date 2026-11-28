@@ -148,12 +148,18 @@ const NEW_PAIRS = [
   // C4D us-west1 and us-west3 (2026-11-28): us-west1 on the Americas SKUs above, us-west3 at the catalog of that day.
   { machine: 'c4d-highcpu-8', zone: 'us-west1-b', spot: [0.01383, 0.00148], standard: [0.0327035, 0.003495578], diskType: 'hyperdisk-balanced', disk: HDB(0.08, 0.005, 0.04) },
   { machine: 'c4d-highcpu-8', zone: 'us-west3-a', spot: [0.01414, 0.00151], standard: [0.0393129, 0.004202034], diskType: 'hyperdisk-balanced', disk: HDB(0.096, 0.006, 0.048) },
+  // N4D in the five pool regions (2026-11-28 catalog; memory per GiB), on the region's Hyperdisk Balanced.
+  { machine: 'n4d-highcpu-8', zone: 'us-central1-b', spot: [0.01741, 0.001981], standard: [0.02911, 0.00331], diskType: 'hyperdisk-balanced', disk: HDB(0.08, 0.005, 0.04) },
+  { machine: 'n4d-highcpu-8', zone: 'us-east1-c', spot: [0.00662, 0.000752], standard: [0.02911, 0.00331], diskType: 'hyperdisk-balanced', disk: HDB(0.09, 0.006, 0.045) },
+  { machine: 'n4d-highcpu-8', zone: 'us-east4-c', spot: [0.01577, 0.001793], standard: [0.02911, 0.00331], diskType: 'hyperdisk-balanced', disk: HDB(0.08, 0.005, 0.04) },
+  { machine: 'n4d-highcpu-8', zone: 'us-east5-b', spot: [0.0147, 0.00167], standard: [0.02911, 0.00331], diskType: 'hyperdisk-balanced', disk: HDB(0.08, 0.005, 0.04) },
+  { machine: 'n4d-highcpu-8', zone: 'us-west4-a', spot: [0.00885, 0.001007], standard: [0.032787, 0.00373], diskType: 'hyperdisk-balanced', disk: HDB(0.09, 0.006, 0.045) },
 ];
 
 test('dollars: a VM in each of M6\'s new family and region pairs is priced at that region\'s rates and boot disk', () => {
   for (const pair of NEW_PAIRS) {
     const c4d = pair.machine.startsWith('c4d-');
-    const memory = c4d ? 15 * 1.073741824 : 16; // c4d-highcpu-8: 15 GiB, in GB; c3d-highcpu-8: 16 GiB
+    const memory = c4d ? 15 * 1.073741824 : 16; // c4d-highcpu-8: 15 GiB, in GB; c3d- and n4d-highcpu-8: 16 GiB
     for (const [provisioning, ip] of [['spot', 0.0025], ['standard', 0.005]]) {
       const [vcpu, mem] = pair[provisioning];
       const got = dollars({ machine: pair.machine, zone: pair.zone, provisioning, diskType: pair.diskType, diskGb: 50, seconds: 3600 });

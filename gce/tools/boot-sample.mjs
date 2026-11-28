@@ -6,7 +6,7 @@
 // (lastStartTimestamp) and when GitHub started the job; the VM's serial console is kept beside the result. From the
 // Mac, with gcloud's default account:
 //   node gce/tools/boot-sample.mjs --image <image name> [--region <r>] [--family <f>] [--machine <m>] [--count 5] [--parallel 2] [--out <dir>]
-// It samples one placement of gce.json: the first in --region (default: any) of --family (c4d, c3d) that names
+// It samples one placement of gce.json: the first in --region (default: any) of --family (c4d, n4d, c3d) that names
 // --machine, on its zones, subnetwork and boot disk type, with --machine (default: the placement's size-4 machine).
 // Every VM and runner it made is gone when it ends. A quota refusal stops it: the pool shares the quota.
 import { mkdirSync, writeFileSync, readFileSync, realpathSync } from 'node:fs';

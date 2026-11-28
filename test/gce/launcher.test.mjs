@@ -466,7 +466,7 @@ test('a ci-kit=gce instance with no row is still cleaned, and gets an orphan row
   await w.gce.insertInstance('us-central1-b', jobInstance({ alloc, zone: 'us-central1-b', machine: 'e2-highcpu-2', provisioning: 'spot', repo: SBX, cpus: 2, image: 'i', jit: 'j', placement: CFG.placements[0], cfg: { ...CFG, egress: 'nat' }, config: COMMIT }));
   w.sim.vm(instanceName(alloc)).status = 'TERMINATED';
   w.g.disks.push({ name: 'stray', zone: 'zones/us-central1-c', users: [], labels: { 'ci-kit': 'gce' }, creationTimestamp: new Date(T0 - 20 * MIN).toISOString() });
-  w.g.instances.push({ name: 'ci-kit-gce-builder-old', status: 'RUNNING', zone: 'zones/us-central1-a', labels: { 'ci-kit': 'gce-builder' }, creationTimestamp: new Date(T0 - 5 * 60 * MIN).toISOString(), machineType: 'x/e2-standard-4' });
+  w.g.instances.push({ name: 'ci-kit-gce-builder-old', status: 'RUNNING', zone: 'zones/us-central1-a', labels: { 'ci-kit': 'gce-builder' }, creationTimestamp: new Date(T0 - 7 * 60 * MIN).toISOString(), machineType: 'x/e2-standard-4' });
   await settle(w, launcher, 2);
   assert.equal(only(rows(w)).end, 'orphan');
   assert.equal(only(rows(w)).egress, 'nat', 'the orphan row takes the egress its VM\'s network interface shows, not the config\'s');

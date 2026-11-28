@@ -30,25 +30,36 @@ export const moreFinal = (a, b) => rank(a) > rank(b);
 //   c3d us-east4: 462F-BF9D-29F2, FEDE-CA21-A2B8; 299E-E8A6-3B63, 4AB8-DEB2-DD17.
 // - c4d us-west1: the same "Americas" SKUs as us-central1 and us-east1, so their rates of 2026-10-21.
 // - c4d us-west3, the catalog on 2026-11-28: A5B9-9FE3-9EB5, A8BA-DAB0-DBF8; D69A-034F-001A, E2B5-D0F0-3847.
+// - n4d, the catalog on 2026-11-28 (memory per GiB; spot core, spot RAM; on-demand core, on-demand RAM):
+//   us-central1: D3A9-FA60-688D, 3581-AC70-6B1B; FF75-7D01-4303, 19B3-529B-52CC.
+//   us-east1: 0E55-F3BC-5422, A246-A05E-F4A5; 6858-7ADA-9A2D, 89BF-1A19-CB94.
+//   us-east4: A34C-F5E7-4076, 7D05-9420-BB9C; 6EC5-3DFC-D9F7, D18D-E803-7FB5.
+//   us-east5: 6BD5-A51E-15EC, FE53-31C0-8A20; 6D57-47FE-1062, 7D72-0CCA-7D76.
+//   us-west4: 973F-B79C-FBA1, 8CC2-79F8-3FF4; AB8A-A9A7-09B8, 4EFF-A019-1840.
 const RATES = {
   'us-central1': {
     c3d: { spot: { vcpu: 0.00715, gib: 0.00096 }, standard: { vcpu: 0.033982, gib: 0.004555 } },
     c4d: { spot: { vcpu: 0.01383, gb: 0.00148 }, standard: { vcpu: 0.0327035, gb: 0.003495578 } },
     e2: { spot: { vcpu: 0.01309, gib: 0.001754 }, standard: { vcpu: 0.021811, gib: 0.002923 } },
+    n4d: { spot: { vcpu: 0.01741, gib: 0.001981 }, standard: { vcpu: 0.02911, gib: 0.00331 } },
   },
   'us-east1': {
     c3d: { spot: { vcpu: 0.00679, gib: 0.000912 }, standard: { vcpu: 0.029563, gib: 0.003959 } },
     c4d: { spot: { vcpu: 0.01383, gb: 0.00148 }, standard: { vcpu: 0.0327035, gb: 0.003495578 } },
+    n4d: { spot: { vcpu: 0.00662, gib: 0.000752 }, standard: { vcpu: 0.02911, gib: 0.00331 } },
   },
   'us-east4': {
     c3d: { spot: { vcpu: 0.01331, gib: 0.001779 }, standard: { vcpu: 0.029563, gib: 0.003959 } },
     c4d: { spot: { vcpu: 0.01735, gb: 0.001855 }, standard: { vcpu: 0.0327035, gb: 0.003495578 } },
+    n4d: { spot: { vcpu: 0.01577, gib: 0.001793 }, standard: { vcpu: 0.02911, gib: 0.00331 } },
   },
   'us-east5': {
     c4d: { spot: { vcpu: 0.01362, gb: 0.001454 }, standard: { vcpu: 0.0327035, gb: 0.003495578 } },
+    n4d: { spot: { vcpu: 0.0147, gib: 0.00167 }, standard: { vcpu: 0.02911, gib: 0.00331 } },
   },
   'us-west4': {
     c4d: { spot: { vcpu: 0.0062, gb: 0.000661 }, standard: { vcpu: 0.036834, gb: 0.00393707 } },
+    n4d: { spot: { vcpu: 0.00885, gib: 0.001007 }, standard: { vcpu: 0.032787, gib: 0.00373 } },
   },
   'us-west1': {
     c4d: { spot: { vcpu: 0.01383, gb: 0.00148 }, standard: { vcpu: 0.0327035, gb: 0.003495578 } },

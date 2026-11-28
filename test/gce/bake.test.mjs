@@ -42,7 +42,7 @@ test('a builder that reports a failed step, powers off without a report, vanishe
   assert.deepEqual(at(running, 'ok', 30 * MIN + 1), { done: true, ok: false, reason: 'timeout' }); // never powered off
 });
 
-test('the bake owns only instances labelled as its own builders, and sweeps those older than 4 h', () => {
+test('the bake owns only instances labelled as its own builders, and sweeps those older than 6 h', () => {
   const mine = instanceShape({ name: `ci-kit-gce-builder-${RUN}`, labels: { 'ci-kit': 'gce-builder', 'ci-kit-run': RUN } });
   const other = instanceShape({ name: 'ci-kit-gce-builder-20261016-000000', labels: { 'ci-kit': 'gce-builder', 'ci-kit-run': '20261016-000000' }, created: '2026-10-16T00:00:00.000Z' });
   const vm = instanceShape({ name: 'ci-kit-gce-abc', labels: { 'ci-kit': 'gce', 'ci-kit-run': RUN }, created: '2026-10-16T00:00:00.000Z' });
@@ -50,8 +50,8 @@ test('the bake owns only instances labelled as its own builders, and sweeps thos
   assert.equal(ownsBakeInstance(other, RUN), false);
   assert.equal(ownsBakeInstance(vm, RUN), false);
   for (const f of FOREIGN.instances) assert.equal(ownsBakeInstance(f, '20260901-000000'), false);
-  assert.deepEqual(staleBakeInstances([other], Date.parse('2026-10-16T03:30:00Z')), [], 'a bake 3.5 h in may still be running');
-  const now = Date.parse('2026-10-16T04:30:00Z');
+  assert.deepEqual(staleBakeInstances([other], Date.parse('2026-10-16T05:30:00Z')), [], 'a bake 5.5 h in may still be running');
+  const now = Date.parse('2026-10-16T06:30:00Z');
   assert.deepEqual(staleBakeInstances([mine, other, vm, ...FOREIGN.instances], now).map((i) => i.name), ['ci-kit-gce-builder-20261016-000000']);
 });
 
@@ -191,8 +191,8 @@ test('the real job passes only once its run succeeded with every job on the bake
   assert.deepEqual(at({ done: true, ok: false, reason: 'exit:2' }, { status: 'in_progress' }), { done: true, ok: false, reason: 'exit:2' });
 });
 
-test('an earlier bake\'s check runner is swept once it is 4 h old and not busy; a younger one may be a bake in flight', () => {
-  const now = Date.parse('2026-10-16T14:00:00Z');
+test('an earlier bake\'s check runner is swept once it is 6 h old and not busy; a younger one may be a bake in flight', () => {
+  const now = Date.parse('2026-10-16T16:00:00Z');
   const runners = [
     { id: 1, name: 'ci-kit-bake-20261016-094500-k3x9', busy: false },
     { id: 2, name: 'ci-kit-bake-20261016-094500-b7c1', busy: true },
@@ -578,10 +578,10 @@ test('a public sandbox gets no runner: the bake fails before registering one', a
   assert.deepEqual(leftInstances(gce), []);
 });
 
-test('a check runner an earlier bake left is unregistered at the start once it is 4 h old; a younger one is left to its bake', async () => {
+test('a check runner an earlier bake left is unregistered at the start once it is 6 h old; a younger one is left to its bake', async () => {
   const gce = fakeGce({ scripts: { builder: OK_BUILDER, smoke: OK_SMOKE, check: OK_CHECK } });
-  const gh = fakeSandbox({ run: OK_RUN, runners: [{ id: 1, name: 'ci-kit-bake-20261016-050000-ol01' }, { id: 2, name: 'ci-kit-bake-20261016-063000-yg01' }] });
+  const gh = fakeSandbox({ run: OK_RUN, runners: [{ id: 1, name: 'ci-kit-bake-20261016-030000-ol01' }, { id: 2, name: 'ci-kit-bake-20261016-050000-yg01' }] });
   await bake(gce, clock(), gh);
-  assert.equal(gh.calls[0], 'unregister ci-kit-bake-20261016-050000-ol01');
-  assert.deepEqual(gh.state.runners.map((r) => r.name), ['ci-kit-bake-20261016-063000-yg01'], 'a bake 3 h in may still be running');
+  assert.equal(gh.calls[0], 'unregister ci-kit-bake-20261016-030000-ol01');
+  assert.deepEqual(gh.state.runners.map((r) => r.name), ['ci-kit-bake-20261016-050000-yg01'], 'a bake 4.75 h in may still be running');
 });
