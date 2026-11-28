@@ -29,15 +29,24 @@ export function regionLimits(body) {
   return limits;
 }
 
-// Each (region, family)'s vCPUs from Cloud Quotas' CPUS_PER_VM_FAMILY quotaInfo: its own entry, else the quota's
-// default (the entry with no dimensions). A value under 0 is unlimited, so no cap. pairs: [[region, family], …].
+// Each (region, family)'s vCPUs from Cloud Quotas' CPUS_PER_VM_FAMILY quotaInfo, in Cloud Quotas' precedence: the
+// (region, family) entry, else the region's, else the family's, else the quota's (no dimensions). An entry counts only
+// where it applies: its dimensions match and its applicableLocations, when given, name the region; one without a value
+// passes to the next. A value under 0 is unlimited, so no cap; 0 is a cap. No applicable value leaves the limit
+// unknown, so the walk inserts and a refusal closes the family for the tick (2026-11-28: C4D in us-west1 and us-west3,
+// whose region-only entries carry no value and whose family and quota defaults apply to europe-west12 alone).
+// pairs: [[region, family], …].
 export function familyLimits(info, pairs) {
   const entries = info.dimensionsInfos ?? [];
-  const fallback = entries.find((e) => !e.dimensions || Object.keys(e.dimensions).length === 0);
   const out = {};
   for (const [region, family] of pairs) {
-    const own = entries.find((e) => e.dimensions?.region === region && e.dimensions?.vm_family?.toLowerCase() === family);
-    const value = Number((own ?? fallback)?.details?.value);
+    const applies = (e, dims) => {
+      const d = e.dimensions ?? {};
+      return Object.keys(d).length === dims.length && dims.every((k) => (k === 'region' ? d.region === region : d.vm_family?.toLowerCase() === family))
+        && (!e.applicableLocations || e.applicableLocations.includes(region)) && e.details?.value !== undefined && e.details?.value !== null;
+    };
+    const entry = [['region', 'vm_family'], ['region'], ['vm_family'], []].map((dims) => entries.find((e) => applies(e, dims))).find(Boolean);
+    const value = Number(entry?.details?.value);
     if (Number.isFinite(value) && value >= 0) out[`${region}|${family}`] = value;
   }
   return out;

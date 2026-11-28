@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, chmodSync, mkdirSync, copyFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -68,6 +68,36 @@ test('bake-check deploys an additive job with the bake timeout, its invoker and 
   ]);
   assert.ok(grants.every(c => c.includes('--member=serviceAccount:ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com')));
   assert.deepEqual(run.calls.filter(c => c[0] === 'scheduler'), []);
+});
+
+// Review of #239 (P2): the bake smokes every placement in turn, so its GCE envelope grows with the placement list; a
+// fixed 180 min ran short at ten placements (30 builder + 10 x 15 smoke + 10 real job).
+test('the bake job\'s timeout follows the placement count and the EC2 accounts', () => {
+  const run = deploy('bake', {});
+  assert.equal(run.status, 0, run.stderr);
+  const kit = (f) => JSON.parse(readFileSync(new URL(`../../pool/config/${f}`, import.meta.url), 'utf8'));
+  const want = 60 + 15 * kit('gce.json').placements.length + 165 * kit('ec2.json').accounts.length;
+  assert.equal(run.state.jobs['ci-kit-bake'].find((a) => a.startsWith('--task-timeout=')), `--task-timeout=${want}m`);
+});
+
+// Review of #239 (P2): the counts reach Bash as one number computed in Node, never as text from the file.
+test('a gce.json whose placements are not a list stops the bake deploy before any job is deployed', () => {
+  for (const placements of ['"8); touch pwned; echo $((1"', '{}', '[]']) {
+    const root = mkdtempSync(join(tmpdir(), 'ci-kit-deploy-bad-'));
+    try {
+      for (const d of ['gce', 'pool/config', 'bin']) mkdirSync(join(root, d), { recursive: true });
+      copyFileSync(SCRIPT, join(root, 'gce/deploy.sh'));
+      writeFileSync(join(root, 'pool/config/gce.json'), `{"placements": ${placements}}`);
+      writeFileSync(join(root, 'bin/gcloud'), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n', { mode: 0o755 });
+      writeFileSync(join(root, 'calls'), '');
+      const run = spawnSync('bash', [join(root, 'gce/deploy.sh'), 'bake'], { cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CALLS: join(root, 'calls') } });
+      assert.notEqual(run.status, 0, placements);
+      assert.doesNotMatch(readFileSync(join(root, 'calls'), 'utf8'), /jobs deploy/, placements);
+      assert.equal(existsSync(join(root, 'pwned')), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 });
 
 test('bake-schedule creates or updates both schedules without changing the weekly cadence or target', () => {

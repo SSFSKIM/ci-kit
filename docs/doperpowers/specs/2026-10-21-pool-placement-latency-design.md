@@ -732,6 +732,33 @@ VM's walk.
   speculation. Very large valid counts are materialized only up to the per-size global-cap bound per tick; physical
   admission remains in the existing launch queue. This is reuse, not the full-standby design excluded above.
 
+- 2026-11-28 (CI-opt, review of ci-kit #239): **code for more placements ships before the placements.** C4D in
+  us-west1 and us-west3 (ci-kit #237: the C4D raises refused) needs launcher code first, so it is two changes: this one,
+  safe with the list unchanged, and the list after it is deployed (the config-before-code skew above, avoided by order
+  rather than fixed). In it:
+  - **A family's limit resolves in Cloud Quotas' precedence and only where an entry applies.** (region, vm_family),
+    then region, then vm_family, then none; an entry counts where its `applicableLocations` name the region and it
+    has a value (0 is a cap, -1 none). C4D in us-west1 and us-west3 has no applicable value: the family and quota
+    defaults Cloud Quotas returns apply to europe-west12 alone. Service Usage reports 24 there, but reading it needs a
+    permission the launcher's account lacks, so the limit stays unknown, as before: the walk inserts, and a refusal
+    closes the family there for the tick. The alternative that lost: taking the family default wherever it applies,
+    which extrapolates another location's entry and lets one without a value mask a real default.
+  - **The walk keeps its progress across ticks.** A walk that skips remembered stocked-out zones and is refused
+    further on renews them. With seven C4D placements (20 spot zones at size 4, three 15 s refusals a tick) the
+    5-minute memory lapsed before the walk passed them and it never reached C3D, which had room throughout
+    (simulated; with eight placements the review's run reached it after 319 s). Renewal holds for any list length and keeps every invariant
+    of the memory: no wait, and a zone lapses 5 min after the walk stops being refused. The alternatives that lost: a
+    TTL sized from the attempts ahead, which skips a recovered first zone for half an hour even when the walk landed
+    at once, and a per-size cursor kept across ticks, a second piece of state beside the memory. Second review: the
+    launcher drops remembered attempts before its walk starts, so the walk is handed the whole candidate order to
+    renew from (`order`), and a race keeps its full ranking for the same reason. Through the Launcher with 15 s
+    refusals and minute ticks, main's code never reached on demand even with eight placements;
+    with renewal, eight and ten placements reach it in 9 and 11 ticks, and a zone that recovers is asked
+    again within 5 min of the walk's last refusal, since renewal needs a refusal further down a finite list.
+  - **The bake job's timeout follows the placement count**: 60 min plus 15 per placement (builder 30, a smoke of up to
+    15 in each, the real job 10, 20 for inserts, the image and cleanup), then the EC2 accounts' 165 each. Eight
+    placements keep today's 180; ten need 210.
+
 ## Surprises & Discoveries
 
 - 2026-10-21 (CI-opt): the first version of this spec and the owner's first standby question assumed a pool hop for

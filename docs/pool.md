@@ -175,11 +175,25 @@ placements is under Quotas and budget.
 The order is speed first; reordering is a commit on main, read by the next tick. `placements` is the only form: the
 old keys (`region`, `subnetwork`, `zones`, `machines`, `machine_fallback`) are refused by `gce/launcher/config.mjs`.
 E2 left the pool with them (its us-central1 quota raise was refused twice); size 2 on a C3D placement runs on
-`c3d-highcpu-4`. Adding a placement is a block in this list plus `gce/deploy.sh network`, which creates its
-subnetwork, router and NAT, and a smoke VM there, both from the change's checkout before it merges (the launcher reads
-main's list every tick, so a placement published before its region is provisioned is walked into and refused). The
-bake reads the `gce.json` bundled at its deploy, so a change to the placements reaches it with
-`gce/deploy.sh bake`.
+`c3d-highcpu-4`.
+
+Adding a placement goes code first, since the launcher reads main's list every tick but runs its deployed revision's
+code (a placement merged ahead of the code it needs is walked by the old launcher, and a ledger row it finalizes then
+is priced, or left unpriced, for good):
+1. Whatever the new placement needs in code (its region's rates in `gce/launcher/ledger.mjs`, anything the walk or
+   the room reads) merges on its own, with the placement list unchanged, and is deployed from merged main:
+   `gce/deploy.sh launcher`, then `gce/deploy.sh bake bake-check` (the bake's timeout follows the placement count it
+   is deployed with; deploy it again after step 3).
+2. From the config change's checkout, before it merges: `gce/deploy.sh network`, which creates the new subnetwork,
+   router and NAT, then a smoke VM in each new placement: `node gce/tools/boot-sample.mjs --image <ready image>
+   --region <region> --family <family> --count 1 --out <dir>`. It passes only with a sample whose check job
+   succeeded: its line ends `success, report …` and `<dir>/samples.json` holds a record with `"conclusion":
+   "success"` (`jq -e 'any(.[]; .conclusion == "success")' <dir>/samples.json`). Exit 0 alone is not a pass: a
+   stock-out in every zone leaves no sample, and a sample can hold a failed or unfinished job; run it again until one
+   succeeds. A placement published before its region is provisioned is walked into and refused.
+3. The config change (the block in this list, `max_vcpus` by the sizing rule) merges; the next tick walks it. Then
+   `gce/deploy.sh bake bake-check` from merged main, since the bake reads the `gce.json` bundled at its deploy, and a
+   bake run, which smokes the new placement and absorbs the image's slow first use in its region.
 
 **The launcher.** Cloud Scheduler's `ci-kit-launcher-tick` POSTs to `ci-kit-launcher`'s `/tick` every minute with an
 OIDC token, and the webhook's Pub/Sub push POSTs to its `/request` when a job is queued in a served repo (The
@@ -234,7 +248,9 @@ size's machine as spot in each zone of the first placement, then of the next, an
 order (an attempt two placements share is made once). `ZONE_RESOURCE_POOL_EXHAUSTED*` moves to the next zone, and the
 launcher remembers that zone, machine and provisioning as stocked out for 5 min (in its process, across ticks; a
 restart forgets): with eight placements a size has 26 spot attempts before its first on-demand one, more refusals than
-one tick's 45 s holds, so the next ticks skip the zones already refused and reach the rest, then on demand. A quota
+one tick's 45 s holds, so the next ticks skip the zones already refused and reach the rest, then on demand. A walk
+that skips remembered zones and is refused further on renews them, so the walk keeps its progress across ticks
+however many attempts lie ahead (a refusal is 15-21 s, about three a tick); they lapse 5 min after its last refusal. A quota
 refusal is remembered for the rest of the tick, scoped to what its message names: a family's CPUs (`CPUS_PER_VM_FAMILY`,
 the refused machine's family, or the older `C3D_CPUS` form) by region and family, so C4D refused in us-central1 leaves
 C3D there to try, any other regional quota (`CPUS`, `INSTANCES`, `IN_USE_ADDRESSES`, disk capacity) by region,
@@ -244,8 +260,12 @@ more vCPUs is skipped, in this walk and the tick's later ones, since a smaller V
 A refusal costs 6-21 s (it is the insert operation's error), and walks in flight together each pay the same one, so
 the walk also knows each placement's limits and skips a full placement without an insert (`gce/launcher/room.mjs`):
 the region's `IN_USE_ADDRESSES` (while egress is external) and `INSTANCES` from regions.get, and the family's vCPUs
-from Cloud Quotas' `CPUS_PER_VM_FAMILY` (region, vm_family) grant, read live and cached for 10 min, so a grant that
-lands is picked up without a config change. What holds them is the tick's own listing (job and bake VMs; a stopped VM
+from Cloud Quotas' `CPUS_PER_VM_FAMILY`, read live and cached for 10 min, so a grant that lands is picked up without a
+config change. The family's limit in a region is the first entry, in Cloud Quotas' precedence, that applies there
+(its `applicableLocations` name the region) and has a value: (region, vm_family), then the region's, then the family's,
+then the quota's. With none, the limit is unknown and not checked: the walk inserts, and a refusal closes that family
+there for the rest of the tick (C4D in us-west1 and us-west3 on 2026-11-28, whose only C4D defaults apply to
+europe-west12; Service Usage reports 24 there, which the launcher's account cannot read). What holds them is the tick's own listing (job and bake VMs; a stopped VM
 holds no vCPUs or address, a NAT VM no address) plus what its walks have sent; a refused insert gives its share back,
 and a refusal that still happens closes that limit for the rest of the tick, for every size. Without a read (the
 cache's first read failed), nothing is skipped as full. The tick summary's `full` counts the attempts skipped, by limit.
@@ -600,8 +620,8 @@ A VM short of NAT ports shows as an error entry in the NAT's log (`resource.type
 CI_KIT_COMMIT=$(git rev-parse HEAD) node gce/bake/bake.mjs     # default commit: the kit's main
 ```
 
-1. It deletes builders and smoke VMs any bake left more than 4 h ago (`STALE_MS`, above the bake job's 180-min task
-   timeout, so a bake still running is never swept).
+1. It deletes builders and smoke VMs any bake left more than 4 h ago (`STALE_MS`, above the GCE share of
+   the bake job's task timeout, 180 min at eight placements, so a bake still running is never swept).
 2. It creates `ci-kit-gce-builder-<run id>` (the run id is UTC seconds plus four random characters, so two bakes never
    share one; on demand: `e2-standard-4`, else `n2d-standard-4` when E2 is refused, on `pd-balanced`; the placements
    and their zones in `gce.json` order) from `ubuntu-2404-lts-amd64`. Its startup script (`gce/bake/builder.sh`)
@@ -733,7 +753,9 @@ smoke, not a job's hash comparison: retain both the console and Actions evidence
 
 **Hourly declaration check (GCE and EC2).** `ci-kit-bake-check` runs the same source as the bake, with
 `CI_KIT_BAKE_IF_STALE=1`, as `ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com`. Its timeout is the bake's
-(180 minutes plus 165 per configured EC2 account). `ci-kit-bake-check-hourly` invokes it at minute 23 of every hour,
+(60 minutes plus 15 per placement of the `gce.json` it is deployed with, 180 at eight, plus 165 per configured EC2
+account). The GCE share must stay under `STALE_MS` (4 h, so eleven placements at most) or a running bake's VMs look
+stale to the next one. `ci-kit-bake-check-hourly` invokes it at minute 23 of every hour,
 UTC. The weekly bake and manual `ci-kit-bake` executions remain unconditional; their job and weekly cadence are unchanged.
 
 Before comparing anything, the check lists **both** jobs' executions, excluding itself. A pending/running execution
@@ -932,7 +954,8 @@ per allocation:
   hand outside the launcher).
 - `seconds` runs from the VM's creation to its deletion, `$` at the rates in `gce/launcher/ledger.mjs` by region and
   family (c3d and e2 in us-central1, 2026-10-16; c4d in us-west4, and M6's c4d in us-central1, us-east1, us-east4
-  and us-east5 and c3d in us-east1 and us-east4, the Cloud Billing catalog on 2026-10-21, SKU ids beside the table),
+  and us-east5 and c3d in us-east1 and us-east4, the Cloud Billing catalog on 2026-10-21; c4d in us-west1 on the
+  same Americas SKUs, and us-west3 on the catalog of 2026-11-28; SKU ids beside the table),
   its egress (its external IPv4, $0.0025 an hour on spot and $0.005 on demand; or under `nat` its
   hours of its region's Cloud NAT gateway, $0.0014 an hour, the NAT's GB processed and its addresses being per region,
   not per VM, and going on the daily line with M6's counts) and the disk by region and type included (Hyperdisk Balanced with the IOPS and throughput its defaults provision above the free baseline). A
@@ -1012,12 +1035,15 @@ the next one, so recompute it by the sizing rule with each grant (C4D us-west4's
 it stays 50).
 `PREEMPTIBLE_CPUS` is 0, so spot VMs count against the ordinary CPU quotas. A family's refusal reads `Quota
 'CPUS_PER_VM_FAMILY' exceeded.  Limit: 50.0 in region us-west4.`, and the launcher skips only that family there for the
-rest of the tick. To check the regional quotas, and the family and all-regions ones (Cloud Quotas only: `regions
-describe` does not list them):
+rest of the tick. To check the regional quotas, the family limits as the launcher resolves them for `gce.json`'s
+placements (`no cap` where it finds none), and the disk and all-regions ones (Cloud Quotas only: `regions describe`
+does not list them), from a checkout:
 
 ```
-for r in us-west4 us-central1 us-east1 us-east4 us-east5; do gcloud compute regions describe $r --project=ssfskim-ci-kit --format=json | jq -c --arg r $r '[.quotas[]|select(.metric|test("^(INSTANCES|IN_USE_ADDRESSES|SSD_TOTAL_GB)$"))|{(.metric):.limit}]|add+{region:$r}'; done
-for q in CPUS-PER-VM-FAMILY-per-project-region HDB-TOTAL-GB-per-project-region CPUS-ALL-REGIONS-per-project; do curl -4 -s -H "Authorization: Bearer $(gcloud auth print-access-token)" -H 'x-goog-user-project: ssfskim-ci-kit' "https://cloudquotas.googleapis.com/v1/projects/ssfskim-ci-kit/locations/global/services/compute.googleapis.com/quotaInfos/$q" | jq -c '.dimensionsInfos[]|select(.details.value!=null)|{d:.dimensions,v:.details.value}' | grep -E 'us-(west4|central1|east1|east4|east5)|"d":null'; done
+jq -r '[.placements[].region]|unique[]' pool/config/gce.json | while read -r r; do gcloud compute regions describe $r --project=ssfskim-ci-kit --format=json | jq -c --arg r $r '[.quotas[]|select(.metric|test("^(INSTANCES|IN_USE_ADDRESSES|SSD_TOTAL_GB)$"))|{(.metric):.limit}]|add+{region:$r}'; done
+quota() { curl -4 -s -H "Authorization: Bearer $(gcloud auth print-access-token)" -H 'x-goog-user-project: ssfskim-ci-kit' "https://cloudquotas.googleapis.com/v1/projects/ssfskim-ci-kit/locations/global/services/compute.googleapis.com/quotaInfos/$1"; }
+quota CPUS-PER-VM-FAMILY-per-project-region | node --input-type=module -e 'import fs from "node:fs"; import { familyLimits, familyOf } from "./gce/launcher/room.mjs"; const pairs = JSON.parse(fs.readFileSync("pool/config/gce.json", "utf8")).placements.flatMap((p) => Object.values(p.machines).map((m) => `${p.region}|${familyOf(m)}`)); const got = familyLimits(JSON.parse(fs.readFileSync(0, "utf8")), [...new Set(pairs)].map((k) => k.split("|"))); for (const k of new Set(pairs)) console.log(k, got[k] ?? "no cap");'
+for q in HDB-TOTAL-GB-per-project-region CPUS-ALL-REGIONS-per-project; do quota $q | jq -c --slurpfile c pool/config/gce.json '.dimensionsInfos[]|select(.details.value!=null)|select(.dimensions.region as $d|$d==null or ([$c[0].placements[].region]|index($d)))|{d:.dimensions,v:.details.value,at:.applicableLocations}'; done
 ```
 
 The billing budget alert on the project ($40, mails at 50/90/100 %) is the billing admin's to create (spec,
