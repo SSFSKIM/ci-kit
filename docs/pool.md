@@ -1024,8 +1024,8 @@ class 1a run is 50 vCPUs on 6 VMs), so a region of 8 addresses holds about 64 vC
 | | | | `max_vcpus` | **512** |
 
 512 is `CPUS-ALL-REGIONS` itself, which bounds every region together, so the sum is also the most the project
-allows; before N4D it was 386, the family grants binding in every region but us-central1, now the addresses do in
-all of them. Recompute it when a grant changes: an
+allows; before N4D it was 386, the family grants binding in every region, now the addresses do in all of them.
+Recompute it when a grant changes: an
 address raise lifts only the regions whose addresses bind (all of them today) up to `CPUS-ALL-REGIONS`, a family raise
 its region up to its addresses. Under `egress: "nat"` no VM holds an address and the sum is of the family grants
 alone, 626 today, so `CPUS-ALL-REGIONS` binds at 512. Each region also holds a
