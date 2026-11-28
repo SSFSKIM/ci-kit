@@ -8,7 +8,7 @@ import { world, gceErr } from './fake-world.mjs';
 import { Launcher } from '../../gce/launcher/launcher.mjs';
 import { createGceLedger } from '../../gce/launcher/ledger-store.mjs';
 import { parseRow, launchRow, renderRow, finalRow, runningRow, dollars } from '../../gce/launcher/ledger.mjs';
-import { WEST, CENTRAL, ONE_REGION_CFG, M6_CFG } from './config-fixtures.mjs';
+import { WEST, CENTRAL, ONE_REGION_CFG, M6_CFG, TEN_CFG } from './config-fixtures.mjs';
 import { allocationId, instanceName, jobInstance, jitRequest, placements, stockoutMemory } from '../../gce/launcher/logic.mjs';
 import { GceError } from '../../lib/gce.mjs';
 
@@ -277,6 +277,81 @@ test('spot stocked out in all 26 zones of eight placements: the next tick skips 
   const vm = w.sim.vm(second.launched[0]);
   assert.equal(vm.labels['ci-kit-provisioning'], 'standard');
   assert.equal(vm.zone.split('/').pop(), 'us-west4-a');
+});
+
+// Review of #239 (P1): a capacity refusal takes 15 s, so a tick's 45 s budget holds three, and the server ticks once a
+// minute. launch() drops the attempts the stock-out memory holds before its walk starts; a walk refused further on still
+// renews them (walkPlacements' `order`), so the memory does not lapse at the front of the list before the walk is past
+// its end. Driven through the Launcher, scheduled minute ticks only. `stocked(p, w)`: whether an insert there is refused.
+async function stockedOutTicks(cfg, size, stocked, { ticks = 40 } = {}) {
+  const config = { ...cfg, repos: [{ repo: SBX }] };
+  const { w, make } = setup({ cfg: config });
+  const stockouts = stockoutMemory();
+  const refusals = []; // the clock at each refusal
+  w.sim.queue(SBX, L(size));
+  const arm = () => {
+    w.g.insertErrors = [];
+    for (const p of placements(size, config)) {
+      const spot = p.provisioning === 'spot';
+      for (let i = 0; i < 3; i += 1) {
+        w.g.insertErrors.push({ match: (zone, body) => zone === p.zone && (body.scheduling.provisioningModel === 'SPOT') === spot && body.machineType.endsWith(`/${p.machine}`) && stocked(p, w), error: () => {
+          w.advance(15_000);
+          refusals.push(w.now());
+          return gceErr(['ZONE_RESOURCE_POOL_EXHAUSTED'])();
+        } });
+      }
+    }
+  };
+  for (let k = 0; k < ticks; k += 1) {
+    const at = T0 + k * MIN;
+    if (w.now() < at) w.advance(at - w.now());
+    arm();
+    const { launched } = await make({ stockouts }).tick();
+    if (launched.length) {
+      const vm = w.sim.vm(launched[0]);
+      return { tick: k + 1, at: w.now(), refusals, machine: vm.machineType.split('/').pop(), zone: vm.zone.split('/').pop(), provisioning: vm.labels['ci-kit-provisioning'] };
+    }
+  }
+  return { tick: null, refusals };
+}
+
+test('every spot zone stocked out, on demand free, 15 s a refusal and minute ticks: the launcher reaches on demand', async () => {
+  for (const cfg of [M6_CFG, TEN_CFG]) {
+    const spot = placements(8, cfg).filter((p) => p.provisioning === 'spot').length;
+    const got = await stockedOutTicks(cfg, 8, (p) => p.provisioning === 'spot');
+    assert.ok(got.tick, `${cfg.placements.length} placements: on demand never reached`);
+    assert.equal(got.provisioning, 'standard');
+    assert.equal(got.zone, cfg.placements[0].zones[0], 'the first on-demand attempt');
+    // Three refusals a tick: the walk is past every spot zone after ceil(spot / 3) ticks, and on demand within one more.
+    assert.ok(got.tick <= Math.ceil(spot / 3) + 1, `${cfg.placements.length} placements: tick ${got.tick} for ${spot} spot zones`);
+    assert.equal(got.refusals.length, spot, 'each spot zone is refused once: none lapses and is asked again');
+  }
+});
+
+test('C4D stocked out, C3D spot free, through the launcher: C3D spot is reached with ten placements', async () => {
+  const c4d = placements(4, TEN_CFG).filter((p) => p.provisioning === 'spot' && p.machine.startsWith('c4d-')).length;
+  const got = await stockedOutTicks(TEN_CFG, 4, (p) => p.machine.startsWith('c4d-'));
+  assert.ok(got.tick, 'C3D never reached');
+  assert.deepEqual([got.machine, got.provisioning, got.zone], ['c3d-highcpu-4', 'spot', 'us-central1-a']);
+  assert.ok(got.tick <= Math.ceil(c4d / 3) + 1, `tick ${got.tick} for ${c4d} C4D zones`);
+});
+
+// What bounds the renewal: it happens only on a refusal of an attempt not yet remembered, further down a finite list.
+// Once the walk has been refused everywhere it makes no insert, renews nothing, and every remembered zone lapses
+// STOCKOUT_TTL_MS (5 min) after its last refusal. So a zone that recovered while the job is unplaced is asked again no
+// later than 5 min (and the next minute tick) after the walk's last refusal.
+test('everything stocked out, then the first zone recovers: it is asked again no later than 5 min after the last refusal', async () => {
+  const first = placements(8, TEN_CFG)[0];
+  let recoveredAt = null;
+  const got = await stockedOutTicks(TEN_CFG, 8, (p, w) => {
+    if (recoveredAt === null && w.now() >= T0 + 3 * MIN) recoveredAt = w.now(); // recovers during the walk
+    return !(recoveredAt !== null && p.zone === first.zone && p.provisioning === first.provisioning);
+  });
+  assert.ok(got.tick, 'never placed');
+  assert.deepEqual([got.zone, got.provisioning], [first.zone, 'spot']);
+  const last = got.refusals.at(-1);
+  assert.ok(got.at <= last + 5 * MIN + MIN, `placed ${(got.at - last) / 1000} s after the last refusal`);
+  assert.equal(got.refusals.length, placements(8, TEN_CFG).length, 'the walk went once through every other zone, then waited for the lapse');
 });
 
 test('an insert whose call timed out but which GCE accepted is found through its zone operation; no second zone is tried', async () => {

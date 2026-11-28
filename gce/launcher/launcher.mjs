@@ -806,6 +806,7 @@ export class Launcher {
         return settled;
       },
       now: this.now, deadline, quota: seen.quota, stockouts: this.stockouts, raced: () => raced, room: ctx.room,
+      order: group.candidates, // what launch() dropped as stocked out is still renewed by a refusal past it
     });
     if (result.stop === 'deadline') out.cut += 1;
     if (unsettled) {
@@ -870,8 +871,10 @@ export class Launcher {
     await ctx.firstTried;
     if (!stillPending()) return;
     const name = row.instance;
-    const next = raceAttempts(attempts, attempt).filter((p) => !quotaBlocks(ctx.seen.quota, p) && !this.stockouts.has(p, this.now()) && (!ctx.room || ctx.room.fits(p)));
-    const groups = [...(next.length ? [{ ...ctx.group, candidates: next }] : []), ...ctx.remaining];
+    const ranked = raceAttempts(attempts, attempt);
+    const next = ranked.filter((p) => !quotaBlocks(ctx.seen.quota, p) && !this.stockouts.has(p, this.now()) && (!ctx.room || ctx.room.fits(p)));
+    // The race's group keeps the remembered stock-outs (launch() drops them again) so its refusals renew them too.
+    const groups = [...(next.length ? [{ ...ctx.group, candidates: ranked }] : []), ...ctx.remaining];
     const unsettled = `${name}: its insert in ${attempt.zone} is unsettled after ${RACE_AFTER_MS / 1000} s`;
     if (!groups.length || this.now() >= ctx.deadline) {
       this.log(`${unsettled}; no race (${!groups.length ? 'no other zone left to try' : 'the tick\'s budget is spent'})`);

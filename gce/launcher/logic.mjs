@@ -339,22 +339,19 @@ export const unsettledInsert = (row) => (row.state !== 'final' && row.slow?.find
 // attempt starts at or past `deadline` (the tick's budget): the walk stops with 'deadline', having created nothing.
 // Once `raced()` (a second allocation races this one's pending insert, spec M6), the walk makes no further attempt and
 // stops with 'raced': the race carries the job, and this allocation is never moved to another zone.
+// `order`: the walk's whole candidate list, `list` included, before any were dropped as stocked out (default `list`),
+// whose remembered stock-outs ahead of a refused attempt are renewed with it.
 // `room` (room.mjs createRoom, the tick's, when the limits are known): an attempt whose placement is full is skipped
 // with no insert; an insert takes its share as it is sent and gives it back when refused or failed, and a quota refusal
 // closes the limit it names for the rest of the tick.
 // Returns {placement, tried, stop: 'exhausted'|'failed'|'unknown'|'deadline'|'raced' when no placement, quota: true if
 // any refused it}. Each of `tried` is the attempt with its outcome, when it was sent (`sent`, ms) and how long it took to
 // settle (`ms`), a quota refusal's `metric`, and an unsettled insert's `operation` (its link) when the API named it.
-export async function walkPlacements(list, { attempt, reconcile, now = Date.now, deadline = Infinity, quota: memory = [], stockouts = null, raced = () => false, room = null }) {
+export async function walkPlacements(list, { attempt, reconcile, now = Date.now, deadline = Infinity, quota: memory = [], stockouts = null, raced = () => false, room = null, order = list }) {
   const tried = [];
-  const passed = []; // the attempts this walk skipped as stocked out
   let quota = false;
   for (const p of list) {
-    if (quotaBlocks(memory, p)) continue;
-    if (stockouts?.has(p, now())) {
-      passed.push(p);
-      continue;
-    }
+    if (quotaBlocks(memory, p) || stockouts?.has(p, now())) continue;
     if (room && !room.fits(p)) {
       room.skip(p);
       continue;
@@ -384,8 +381,11 @@ export async function walkPlacements(list, { attempt, reconcile, now = Date.now,
     if (outcome === 'created') return { placement: p, tried, quota };
     if (outcome !== 'unknown') room?.release(p);
     if (outcome === 'capacity') {
-      // The walk keeps its progress: what it passed stays remembered while what lies past it is refused too.
-      for (const q of [...passed, p]) stockouts?.add(q, now());
+      // The walk keeps its progress: what is remembered ahead of this attempt in the full order (a caller may have
+      // dropped it from `list` already) stays remembered while what lies past it is refused too.
+      const at = now();
+      const ahead = order.slice(0, Math.max(0, order.indexOf(p)));
+      for (const q of [...ahead.filter((a) => stockouts?.has(a, at)), p]) stockouts?.add(q, at);
       continue;
     }
     if (outcome === 'quota') {

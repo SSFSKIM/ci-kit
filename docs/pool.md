@@ -185,8 +185,12 @@ is priced, or left unpriced, for good):
    `gce/deploy.sh launcher`, then `gce/deploy.sh bake bake-check` (the bake's timeout follows the placement count it
    is deployed with; deploy it again after step 3).
 2. From the config change's checkout, before it merges: `gce/deploy.sh network`, which creates the new subnetwork,
-   router and NAT, and a smoke VM there (`node gce/tools/boot-sample.mjs --image <ready image> --region <region>
-   --family <family> --count 1`). A placement published before its region is provisioned is walked into and refused.
+   router and NAT, then a smoke VM in each new placement: `node gce/tools/boot-sample.mjs --image <ready image>
+   --region <region> --family <family> --count 1 --out <dir>`. It passes only with a sample whose check job
+   succeeded: its line ends `success, report …` and `<dir>/samples.json` holds a record with `"conclusion":
+   "success"` (`jq -e 'any(.[]; .conclusion == "success")' <dir>/samples.json`). Exit 0 alone is not a pass: a
+   stock-out in every zone leaves no sample, and a sample can hold a failed or unfinished job; run it again until one
+   succeeds. A placement published before its region is provisioned is walked into and refused.
 3. The config change (the block in this list, `max_vcpus` by the sizing rule) merges; the next tick walks it. Then
    `gce/deploy.sh bake bake-check` from merged main, since the bake reads the `gce.json` bundled at its deploy, and a
    bake run, which smokes the new placement and absorbs the image's slow first use in its region.
@@ -1036,11 +1040,10 @@ placements (`no cap` where it finds none), and the disk and all-regions ones (Cl
 does not list them), from a checkout:
 
 ```
-regions=$(jq -r '[.placements[].region]|unique|join(" ")' pool/config/gce.json)
-for r in $regions; do gcloud compute regions describe $r --project=ssfskim-ci-kit --format=json | jq -c --arg r $r '[.quotas[]|select(.metric|test("^(INSTANCES|IN_USE_ADDRESSES|SSD_TOTAL_GB)$"))|{(.metric):.limit}]|add+{region:$r}'; done
+jq -r '[.placements[].region]|unique[]' pool/config/gce.json | while read -r r; do gcloud compute regions describe $r --project=ssfskim-ci-kit --format=json | jq -c --arg r $r '[.quotas[]|select(.metric|test("^(INSTANCES|IN_USE_ADDRESSES|SSD_TOTAL_GB)$"))|{(.metric):.limit}]|add+{region:$r}'; done
 quota() { curl -4 -s -H "Authorization: Bearer $(gcloud auth print-access-token)" -H 'x-goog-user-project: ssfskim-ci-kit' "https://cloudquotas.googleapis.com/v1/projects/ssfskim-ci-kit/locations/global/services/compute.googleapis.com/quotaInfos/$1"; }
 quota CPUS-PER-VM-FAMILY-per-project-region | node --input-type=module -e 'import fs from "node:fs"; import { familyLimits, familyOf } from "./gce/launcher/room.mjs"; const pairs = JSON.parse(fs.readFileSync("pool/config/gce.json", "utf8")).placements.flatMap((p) => Object.values(p.machines).map((m) => `${p.region}|${familyOf(m)}`)); const got = familyLimits(JSON.parse(fs.readFileSync(0, "utf8")), [...new Set(pairs)].map((k) => k.split("|"))); for (const k of new Set(pairs)) console.log(k, got[k] ?? "no cap");'
-for q in HDB-TOTAL-GB-per-project-region CPUS-ALL-REGIONS-per-project; do quota $q | jq -c --arg r "$regions" '.dimensionsInfos[]|select(.details.value!=null)|select(.dimensions.region as $d|$d==null or ($r|split(" ")|index($d)))|{d:.dimensions,v:.details.value,at:.applicableLocations}'; done
+for q in HDB-TOTAL-GB-per-project-region CPUS-ALL-REGIONS-per-project; do quota $q | jq -c --slurpfile c pool/config/gce.json '.dimensionsInfos[]|select(.details.value!=null)|select(.dimensions.region as $d|$d==null or ([$c[0].placements[].region]|index($d)))|{d:.dimensions,v:.details.value,at:.applicableLocations}'; done
 ```
 
 The billing budget alert on the project ($40, mails at 50/90/100 %) is the billing admin's to create (spec,

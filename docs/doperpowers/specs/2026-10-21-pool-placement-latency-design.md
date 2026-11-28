@@ -749,7 +749,12 @@ VM's walk.
     (simulated; with eight placements the review's run reached it after 319 s). Renewal holds for any list length and keeps every invariant
     of the memory: no wait, and a zone lapses 5 min after the walk stops being refused. The alternatives that lost: a
     TTL sized from the attempts ahead, which skips a recovered first zone for half an hour even when the walk landed
-    at once, and a per-size cursor kept across ticks, a second piece of state beside the memory.
+    at once, and a per-size cursor kept across ticks, a second piece of state beside the memory. Second review: the
+    launcher drops remembered attempts before its walk starts, so the walk is handed the whole candidate order to
+    renew from (`order`), and a race keeps its full ranking for the same reason. Through the Launcher with 15 s
+    refusals and minute ticks, main's code never reached on demand even with eight placements;
+    with renewal, eight and ten placements reach it in 9 and 11 ticks, and a zone that recovers is asked
+    again within 5 min of the walk's last refusal, since renewal needs a refusal further down a finite list.
   - **The bake job's timeout follows the placement count**: 60 min plus 15 per placement (builder 30, a smoke of up to
     15 in each, the real job 10, 20 for inserts, the image and cleanup), then the EC2 accounts' 165 each. Eight
     placements keep today's 180; ten need 210.

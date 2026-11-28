@@ -14,7 +14,7 @@ const httpError = (status, message = `HTTP ${status}`) => Object.assign(new Erro
 // zones: the zones an aggregated listing returns a scope for (every zone of the project, as the real one does).
 const ZONES = [
   'us-central1-a', 'us-central1-b', 'us-central1-c', 'us-central1-f', 'us-west4-a', 'us-west4-b', 'us-west4-c',
-  'us-east1-b', 'us-east1-c', 'us-east1-d', 'us-east4-a', 'us-east4-b', 'us-east4-c', 'us-east5-a', 'us-east5-b', 'us-east5-c', 'europe-west4-a',
+  'us-east1-b', 'us-east1-c', 'us-east1-d', 'us-east4-a', 'us-east4-b', 'us-east4-c', 'us-east5-a', 'us-east5-b', 'us-east5-c', 'us-west1-a', 'us-west1-b', 'us-west1-c', 'us-west3-a', 'us-west3-b', 'us-west3-c', 'europe-west4-a',
 ];
 
 export function world({ start, repos = { 'SSFSKIM/ci-kit-sandbox': { private: true } }, images, zones = ZONES } = {}) {

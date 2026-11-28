@@ -168,14 +168,20 @@ deploy_bake_job() {
   # the real job (10), and 20 for inserts, the image and cleanup (eight placements: 180). Then each EC2 account's
   # builder (45), image (30), smoke/check (20 each, after up to 15 each of spot capacity rounds) and cleanup, with API
   # margin. Disabled accounts still receive images, like their guard legs.
-  local accounts placements timeout
-  accounts=$(node -e '
+  local timeout
+  timeout=$(node -e '
     const fs = require("node:fs");
-    try { console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).accounts.length); }
-    catch (e) { if (e.code === "ENOENT") console.log(0); else throw e; }
-  ' "$KIT/pool/config/ec2.json")
-  placements=$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).placements.length)' "$KIT/pool/config/gce.json")
-  timeout=$((60 + 15 * placements + 165 * accounts))
+    const list = (file, key, missing) => {
+      let config;
+      try { config = JSON.parse(fs.readFileSync(file, "utf8")); }
+      catch (e) { if (e.code === "ENOENT" && missing !== undefined) return missing; throw e; }
+      if (!Array.isArray(config[key])) throw new Error(`${file}: ${key} is not a list`);
+      return config[key];
+    };
+    const placements = list(process.argv[1], "placements").length;
+    if (placements < 1) throw new Error(`${process.argv[1]}: no placements`);
+    console.log(60 + 15 * placements + 165 * list(process.argv[2], "accounts", []).length);
+  ' "$KIT/pool/config/gce.json" "$KIT/pool/config/ec2.json") || return
   g run jobs deploy "$job" --source="$KIT" --region="$REGION" --service-account="$SA" \
     --command=launcher --args=node,gce/bake/bake.mjs --labels=ci-kit=bake \
     --tasks=1 --max-retries=0 --task-timeout="${timeout}m" --cpu=1 --memory=512Mi "$@"
