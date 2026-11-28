@@ -154,8 +154,9 @@ machine for every size (`machines`: 2, 4, 8, 16) and the boot `disk_type`.
 ]
 ```
 
-The pool's placements (spec M6, 2026-10-21), in walk order; C4D's sizes are `c4d-highcpu-2/4/8/16` on
-`hyperdisk-balanced`, C3D's `c3d-highcpu-4/4/8/16` on `pd-balanced`. A region with two placements has one subnetwork:
+The pool's placements (spec M6, 2026-10-21; N4D since 2026-11-28), in walk order; C4D's sizes are
+`c4d-highcpu-2/4/8/16` and N4D's `n4d-highcpu-2/4/8/16`, both on `hyperdisk-balanced` (N4D refuses Persistent Disk
+boot disks), C3D's `c3d-highcpu-4/4/8/16` on `pd-balanced`. A region with several placements has one subnetwork:
 
 | # | family | region | zones | subnetwork |
 |---|---|---|---|---|
@@ -164,12 +165,19 @@ The pool's placements (spec M6, 2026-10-21), in walk order; C4D's sizes are `c4d
 | 3 | C4D | us-east1 | b, c, d | `ci-kit-us-east1` |
 | 4 | C4D | us-east4 | a, b, c | `ci-kit-us-east4` |
 | 5 | C4D | us-east5 | a, b, c | `ci-kit-us-east5` |
-| 6 | C3D | us-central1 | a, b, c, f | `ci-kit-us-central1` |
-| 7 | C3D | us-east1 | b, c, d | `ci-kit-us-east1` |
-| 8 | C3D | us-east4 | a, b, c | `ci-kit-us-east4` |
+| 6 | N4D | us-west4 | a, b, c | `ci-kit-us-west4` |
+| 7 | N4D | us-central1 | a, b, c, f | `ci-kit-us-central1` |
+| 8 | N4D | us-east1 | b, c, d | `ci-kit-us-east1` |
+| 9 | N4D | us-east4 | a, b, c | `ci-kit-us-east4` |
+| 10 | N4D | us-east5 | a, b, c | `ci-kit-us-east5` |
+| 11 | C3D | us-central1 | a, b, c, f | `ci-kit-us-central1` |
+| 12 | C3D | us-east1 | b, c, d | `ci-kit-us-east1` |
+| 13 | C3D | us-east4 | a, b, c | `ci-kit-us-east4` |
 
-Every zone named offers the placement's machines (`gcloud compute machine-types list`, 2026-10-21). us-south1 and
-us-west2 offer no C4D; us-east5 is C4D only, its C3D grant (24) left unused. How `max_vcpus` follows these
+Every zone named offers the placement's machines (`gcloud compute machine-types list`, 2026-10-21; N4D's, 2026-11-28).
+us-south1 and us-west2 offer no C4D; us-east5 has no C3D placement, its C3D grant (24) left unused. N4D runs on the
+same CPU as C4D (AMD EPYC 9B45) at 0.96 to 1.12 of its time, 0.64 to 0.76 of C3D's (spec, Decision Log
+2026-11-28), so it is the tier a job reaches when the C4D grants are full. How `max_vcpus` follows these
 placements is under Quotas and budget.
 
 The order is speed first; reordering is a commit on main, read by the next tick. `placements` is the only form: the
@@ -247,7 +255,7 @@ A launch writes the `launching` row, mints the JIT config (runner name = instanc
 size's machine as spot in each zone of the first placement, then of the next, and so on; then on demand in the same
 order (an attempt two placements share is made once). `ZONE_RESOURCE_POOL_EXHAUSTED*` moves to the next zone, and the
 launcher remembers that zone, machine and provisioning as stocked out for 5 min (in its process, across ticks; a
-restart forgets): with eight placements a size has 26 spot attempts before its first on-demand one, more refusals than
+restart forgets): with thirteen placements a size has 42 spot attempts before its first on-demand one, more refusals than
 one tick's 45 s holds, so the next ticks skip the zones already refused and reach the rest, then on demand. A walk
 that skips remembered zones and is refused further on renews them, so the walk keeps its progress across ticks
 however many attempts lie ahead (a refusal is 15-21 s, about three a tick); they lapse 5 min after its last refusal. A quota
@@ -1004,22 +1012,25 @@ The sizing rule: `max_vcpus` is the sum over the placements' regions of what eac
 of its families' granted vCPUs (`CPUS-PER-VM-FAMILY`, summed over the region's placements) and its granted external
 addresses times 8. Under `egress: "external"` every VM holds one address, and 8 vCPUs is the pool's mean VM (a MAWS
 class 1a run is 50 vCPUs on 6 VMs), so a region of 8 addresses holds about 64 vCPUs whatever its CPU grants. On
-2026-10-21 (Cloud Quotas, read-only):
+2026-11-28 (Cloud Quotas, read-only):
 
 | region | family vCPUs granted | addresses | addresses × 8 | holds |
 |---|---|---:|---:|---:|
-| us-west4 | C4D 50 | 8 | 64 | 50 |
-| us-central1 | C4D 24 + C3D 192 = 216 | 32 | 256 | 216 |
-| us-east1 | C4D 24 + C3D 24 = 48 | 8 | 64 | 48 |
-| us-east4 | C4D 24 + C3D 24 = 48 | 8 | 64 | 48 |
-| us-east5 | C4D 24 | 8 | 64 | 24 |
-| | | | `max_vcpus` | **386** |
+| us-west4 | C4D 50 + N4D 48 = 98 | 8 | 64 | 64 |
+| us-central1 | C4D 24 + N4D 48 + C3D 192 = 264 | 32 | 256 | 256 |
+| us-east1 | C4D 24 + N4D 48 + C3D 24 = 96 | 8 | 64 | 64 |
+| us-east4 | C4D 24 + N4D 48 + C3D 24 = 96 | 8 | 64 | 64 |
+| us-east5 | C4D 24 + N4D 48 = 72 | 8 | 64 | 64 |
+| | | | `max_vcpus` | **512** |
 
-386 is under `CPUS-ALL-REGIONS` (512), which bounds every region together. Recompute it when a grant changes: an
-address raise lifts only the regions whose addresses bind (none today), a family raise its region up to its addresses.
-Under `egress: "nat"` no VM holds an address and the sum is of the family grants alone, the same 386 today. Each region also holds a
+512 is `CPUS-ALL-REGIONS` itself, which bounds every region together, so the sum is also the most the project
+allows; before N4D it was 386, the family grants binding in every region, now the addresses do in all of them.
+Recompute it when a grant changes: an
+address raise lifts only the regions whose addresses bind (all of them today) up to `CPUS-ALL-REGIONS`, a family raise
+its region up to its addresses. Under `egress: "nat"` no VM holds an address and the sum is of the family grants
+alone, 626 today, so `CPUS-ALL-REGIONS` binds at 512. Each region also holds a
 Hyperdisk Balanced capacity quota (`HDB-TOTAL-GB`: 4096 in us-west4, us-central1, us-east1 and us-east5; us-east4 still
-500, ten 50 GB boot disks, above its 8 addresses) and `SSD-TOTAL-GB` for pd-balanced (500 in the east regions, ten
+500, ten 50 GB boot disks, shared by C4D and N4D there and above its 8 addresses) and `SSD-TOTAL-GB` for pd-balanced (500 in the east regions, ten
 disks). Granted through Cloud Quotas:
 - 2026-10-21 (M6): `CPUS-ALL-REGIONS` 512; C4D per-family 24 in us-central1, us-east1, us-east4 and us-east5 (the
   default), C3D 24 in us-east1 and us-east4 (the default); `HDB-TOTAL-GB` 4096 as above; each east region's

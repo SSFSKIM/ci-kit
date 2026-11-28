@@ -779,6 +779,18 @@ VM's walk.
   placements; a VM a bake leaves behind costs two more hours at most. Nothing else in the walk, the room, the bake or
   `boot-sample` names a family or assumes two.
 
+- 2026-11-28 (CI-opt): **N4D between C4D and C3D, in the five pool regions.** Jobs that find C4D full fell to C3D
+  (ci-kit #237), and the C4D raises were refused; N4D has its own grant of 48 vCPUs in each pool region. Measured
+  2026-11-28 with the workloads and method of the C3D disk measurement on #237 (n = 5 VMs each, us-east5, on demand):
+  `n4d-highcpu-4` reports C4D's CPU (AMD EPYC 9B45) and takes 0.96 to 1.12 times as long as the same-session C4D
+  control (compile 1.04, `npm ci` 1.12, `pip install` 1.04, single-threaded Python 1.03, sysbench 1.00 to 1.01), which
+  is 0.64 to 0.76 of C3D's time; one N4D VM of five was about 10% slow throughout. The pool image boots on it and
+  passed the smoke check (spot, 50 GB `hyperdisk-balanced`, gVNIC, no external address); Persistent Disk boot disks
+  are refused, so it takes C4D's disk type. Order: C4D, N4D, C3D. `max_vcpus` 386 → 512 by the sizing rule (the
+  addresses now bind in every region), which is `CPUS-ALL-REGIONS` itself. Not taken: C4 (0.72 to 0.79 of C3D on
+  compile, install and Python, slower than C3D on sysbench) and N4 (no faster than C3D); C4D and N4D already fill
+  what the addresses hold.
+
 ## Surprises & Discoveries
 
 - 2026-10-21 (CI-opt): the first version of this spec and the owner's first standby question assumed a pool hop for
