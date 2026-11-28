@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { GceError } from '../../lib/gce.mjs';
 import { parseGceConfig, placementZones } from '../../gce/launcher/config.mjs';
-import { WEST, CENTRAL, COMMON, NEW_CFG, ONE_REGION_CFG as OLD_CFG, M6_CFG, M6_PLACEMENTS, SHIPPED_PLACEMENTS } from './config-fixtures.mjs';
+import { WEST, CENTRAL, COMMON, NEW_CFG, ONE_REGION_CFG as OLD_CFG, M6_CFG, M6_PLACEMENTS, TEN_PLACEMENTS, TEN_CFG } from './config-fixtures.mjs';
 import { placements, walkPlacements, quotaScope, quotaBlocks, largestMachineCpus, jobInstance, viewInstance, stockoutMemory, STOCKOUT_TTL_MS } from '../../gce/launcher/logic.mjs';
 
 const key = (p) => `${p.machine}/${p.provisioning}@${p.zone}`;
@@ -209,6 +209,45 @@ test('a capacity refusal is remembered for its zone, machine and provisioning un
   assert.ok(STOCKOUT_TTL_MS >= 60_000 && STOCKOUT_TTL_MS <= 10 * 60_000, 'a few minutes: past a tick or two, short of a lasting skip');
 });
 
+// Review of #239 (P2): minute ticks, 4 s of preparation, a tick's 45 s budget and 15 s a C4D capacity refusal let a walk
+// try about three stocked-out zones a tick. A memory that expired before the walk got past every C4D zone restarted it
+// at the first one, so with seven C4D placements it never reached C3D, which had room throughout. The walk carries its
+// progress: every zone it skipped as stocked out stays remembered while its later attempts are refused too.
+async function ticksToFallback(cfg, { ticks = 40 } = {}) {
+  const stockouts = stockoutMemory();
+  let t = 0;
+  for (let k = 0; k < ticks; k++) {
+    const start = k * 60_000;
+    t = start + 4_000;
+    const result = await walkPlacements(placements(4, cfg), {
+      attempt: async (p) => {
+        if (p.machine.startsWith('c4d-')) {
+          t += 15_000;
+          throw stockedOut();
+        }
+      },
+      reconcile: async () => 'unknown', now: () => t, deadline: start + 45_000, stockouts,
+    });
+    if (result.placement) return { tick: k + 1, placement: result.placement };
+  }
+  return null;
+}
+
+test('every C4D zone stocked out and C3D free: the walk reaches C3D, however many C4D placements are ahead of it', async () => {
+  const far = ['europe-west1', 'europe-west2', 'europe-west3', 'europe-west4', 'asia-east1'].map((region) => ({
+    ...TEN_PLACEMENTS[0], region, subnetwork: `ci-kit-${region}`, zones: ['a', 'b', 'c'].map((l) => `${region}-${l}`),
+  }));
+  const LONG_CFG = parseGceConfig(JSON.stringify({ ...COMMON, placements: [...TEN_PLACEMENTS.slice(0, 7), ...far, ...TEN_PLACEMENTS.slice(7)] }));
+  for (const cfg of [M6_CFG, TEN_CFG, LONG_CFG]) {
+    const c4dSpot = placements(4, cfg).filter((p) => p.provisioning === 'spot' && p.machine.startsWith('c4d-')).length;
+    const reached = await ticksToFallback(cfg);
+    assert.ok(reached, `${cfg.placements.length} placements: never reached C3D`);
+    assert.equal(reached.placement.machine, 'c3d-highcpu-4');
+    assert.equal(reached.placement.provisioning, 'spot', 'C3D spot, before any on-demand attempt');
+    assert.ok(reached.tick <= Math.ceil(c4dSpot / 2) + 1, `${cfg.placements.length} placements: tick ${reached.tick} for ${c4dSpot} C4D zones`);
+  }
+});
+
 test('every spot attempt remembered stocked out: the walk\'s first attempt is on demand', async () => {
   const stockouts = stockoutMemory();
   for (const p of placements(8, M6_CFG).filter((a) => a.provisioning === 'spot')) stockouts.add(p, 0);
@@ -240,13 +279,13 @@ test('the job VM is on its placement\'s subnetwork and boot disk type, and label
   assert.equal(viewInstance({ ...c, labels: {}, zone: 'x/us-central1-a', creationTimestamp: '2026-10-21T00:00:00Z' }).diskType, null);
 });
 
-test('the shipped gce.json is the pool: M6\'s eight placements and C4D us-west1 and us-west3, C4D before C3D, no E2', () => {
+test('the shipped gce.json is the spec\'s pool: M6\'s eight placements, C4D before C3D, no E2', () => {
   const text = readFileSync(new URL('../../pool/config/gce.json', import.meta.url), 'utf8');
   const shipped = parseGceConfig(text);
   const id = (p) => `${p.machines[8]}@${p.region}`;
   const byId = (list) => Object.fromEntries(list.map((p) => [id(p), p]));
-  assert.deepEqual(byId(shipped.placements), byId(SHIPPED_PLACEMENTS), 'the same ten placements (their order is a commit on main)');
-  assert.equal(shipped.placements.length, 10);
+  assert.deepEqual(byId(shipped.placements), byId(M6_PLACEMENTS), 'the same eight placements (their order is a commit on main)');
+  assert.equal(shipped.placements.length, 8);
   const first = (family) => shipped.placements.findIndex((p) => p.machines[8].startsWith(`${family}-`));
   const last = (family) => shipped.placements.findLastIndex((p) => p.machines[8].startsWith(`${family}-`));
   assert.ok(last('c4d') < first('c3d'), 'speed first: every C4D placement before any C3D one');

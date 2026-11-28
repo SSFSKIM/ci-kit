@@ -732,17 +732,27 @@ VM's walk.
   speculation. Very large valid counts are materialized only up to the per-size global-cap bound per tick; physical
   admission remains in the existing launch queue. This is reuse, not the full-standby design excluded above.
 
-- 2026-11-28 (CI-opt): **C4D in us-west1 and us-west3, after the five C4D placements and before C3D.** At the bursts
-  of 2026-11-28 jobs fell to C3D for C4D quota, not capacity: every C4D region was at its `CPUS-PER-VM-FAMILY` grant
-  (24; 50 in us-west4, where its 8 addresses bound first), and C3D runs a lane 1.13-1.37x as long, the CPU and not the
-  disk (ci-kit #237). Google refused raises in four regions the same day (128/64, then 48). Every further region
-  brings its own default grant, and these are the two US regions outside the pool that offer `c4d-highcpu-2/4/8/16` with
-  `hyperdisk-balanced` (us-west1 a/b/c; us-west3 a only): 24 C4D vCPUs each, 8 addresses, 24 instances, 500 GB of
-  Hyperdisk, so six size-4 VMs each, and `max_vcpus` 386 → 434 by the sizing rule (under `CPUS-ALL-REGIONS` 512).
-  Their C4D grant has no entry of its own in Cloud Quotas, only the family's default, which the room now reads.
-  Not taken yet: C4D on other continents (more default grants, at the latency of a transatlantic or transpacific
-  runner and its pulls), and another machine family as a middle tier between C4D and C3D (a family's own default
-  grant per region, worth it only if it measures faster than C3D per vCPU).
+- 2026-11-28 (CI-opt, review of ci-kit #239): **code for more placements ships before the placements.** C4D in
+  us-west1 and us-west3 (ci-kit #237: the C4D raises refused) needs launcher code first, so it is two changes: this one,
+  safe with the list unchanged, and the list after it is deployed (the config-before-code skew above, avoided by order
+  rather than fixed). In it:
+  - **A family's limit resolves in Cloud Quotas' precedence and only where an entry applies.** (region, vm_family),
+    then region, then vm_family, then none; an entry counts where its `applicableLocations` name the region and it
+    has a value (0 is a cap, -1 none). C4D in us-west1 and us-west3 has no applicable value: the family and quota
+    defaults Cloud Quotas returns apply to europe-west12 alone. Service Usage reports 24 there, but reading it needs a
+    permission the launcher's account lacks, so the limit stays unknown, as before: the walk inserts, and a refusal
+    closes the family there for the tick. The alternative that lost: taking the family default wherever it applies,
+    which extrapolates another location's entry and lets one without a value mask a real default.
+  - **The walk keeps its progress across ticks.** A walk that skips remembered stocked-out zones and is refused
+    further on renews them. With seven C4D placements (20 spot zones at size 4, three 15 s refusals a tick) the
+    5-minute memory lapsed before the walk passed them and it never reached C3D, which had room throughout
+    (simulated; with eight placements the review's run reached it after 319 s). Renewal holds for any list length and keeps every invariant
+    of the memory: no wait, and a zone lapses 5 min after the walk stops being refused. The alternatives that lost: a
+    TTL sized from the attempts ahead, which skips a recovered first zone for half an hour even when the walk landed
+    at once, and a per-size cursor kept across ticks, a second piece of state beside the memory.
+  - **The bake job's timeout follows the placement count**: 60 min plus 15 per placement (builder 30, a smoke of up to
+    15 in each, the real job 10, 20 for inserts, the image and cleanup), then the EC2 accounts' 165 each. Eight
+    placements keep today's 180; ten need 210.
 
 ## Surprises & Discoveries
 

@@ -70,6 +70,16 @@ test('bake-check deploys an additive job with the bake timeout, its invoker and 
   assert.deepEqual(run.calls.filter(c => c[0] === 'scheduler'), []);
 });
 
+// Review of #239 (P2): the bake smokes every placement in turn, so its GCE envelope grows with the placement list; a
+// fixed 180 min ran short at ten placements (30 builder + 10 x 15 smoke + 10 real job).
+test('the bake job\'s timeout follows the placement count and the EC2 accounts', () => {
+  const run = deploy('bake', {});
+  assert.equal(run.status, 0, run.stderr);
+  const kit = (f) => JSON.parse(readFileSync(new URL(`../../pool/config/${f}`, import.meta.url), 'utf8'));
+  const want = 60 + 15 * kit('gce.json').placements.length + 165 * kit('ec2.json').accounts.length;
+  assert.equal(run.state.jobs['ci-kit-bake'].find((a) => a.startsWith('--task-timeout=')), `--task-timeout=${want}m`);
+});
+
 test('bake-schedule creates or updates both schedules without changing the weekly cadence or target', () => {
   for (const state of [{}, { schedules: { 'ci-kit-bake-weekly': [], 'ci-kit-bake-check-hourly': [] } }]) {
     const run = deploy('bake-schedule', state);
@@ -175,7 +185,7 @@ test('today\'s network and the shipped placements: the two subnetworks that exis
   assert.deepEqual(run.state.subnets.slice(0, 2), today);
   const ranges = run.state.subnets.map((s) => s.range);
   assert.equal(new Set(ranges).size, ranges.length, 'no two subnetworks share a range');
-  assert.deepEqual(ranges.slice(2).sort(), ['10.64.32.0/20', '10.64.48.0/20', '10.64.64.0/20', '10.64.80.0/20', '10.64.96.0/20']);
+  assert.deepEqual(ranges.slice(2).sort(), ['10.64.32.0/20', '10.64.48.0/20', '10.64.64.0/20']);
   assert.deepEqual(run.state.nats.sort(), [...REGIONS].sort(), 'a router and NAT in each new region');
 });
 

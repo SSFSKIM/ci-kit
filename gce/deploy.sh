@@ -164,15 +164,18 @@ deploy_bake_job() {
   shift
   # Source deploy includes ec2/, pool/bake/, lib/aws.mjs and package-lock.json's SDK dependencies.
   # Roles come only from pool/config/ec2.json; there are no AWS keys or duplicate role env maps.
-  # GCE keeps its 180-minute envelope, followed by each account's builder (45), image (30), smoke/check
-  # (20 each, after up to 15 each of spot capacity rounds) and cleanup, with API margin. Disabled accounts still receive images, like their guard legs.
-  local accounts timeout
+  # GCE's envelope follows gce.json's placements: the builder (30 min), a smoke of up to 15 in each placement in turn,
+  # the real job (10), and 20 for inserts, the image and cleanup (eight placements: 180). Then each EC2 account's
+  # builder (45), image (30), smoke/check (20 each, after up to 15 each of spot capacity rounds) and cleanup, with API
+  # margin. Disabled accounts still receive images, like their guard legs.
+  local accounts placements timeout
   accounts=$(node -e '
     const fs = require("node:fs");
     try { console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).accounts.length); }
     catch (e) { if (e.code === "ENOENT") console.log(0); else throw e; }
   ' "$KIT/pool/config/ec2.json")
-  timeout=$((180 + 165 * accounts))
+  placements=$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).placements.length)' "$KIT/pool/config/gce.json")
+  timeout=$((60 + 15 * placements + 165 * accounts))
   g run jobs deploy "$job" --source="$KIT" --region="$REGION" --service-account="$SA" \
     --command=launcher --args=node,gce/bake/bake.mjs --labels=ci-kit=bake \
     --tasks=1 --max-retries=0 --task-timeout="${timeout}m" --cpu=1 --memory=512Mi "$@"
