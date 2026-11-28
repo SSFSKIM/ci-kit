@@ -759,6 +759,18 @@ VM's walk.
     15 in each, the real job 10, 20 for inserts, the image and cleanup), then the EC2 accounts' 165 each. Eight
     placements keep today's 180; ten need 210.
 
+- 2026-11-28 (CI-opt, the smoke of ci-kit #240): **the two regions were not added, and an entry without a value is a
+  limit of 0.** The smoke that "Adding a placement" puts before the merge was refused in us-west1 with `QUOTA_EXCEEDED
+  Quota 'CPUS_PER_VM_FAMILY' exceeded. Limit: 0.0 in region us-west1`; us-west3's one zone was out of capacity, and
+  requests for 24 vCPUs in each were denied within a minute. So the entry above was wrong about these regions: their
+  region-only entries have empty `details`, which is a value of 0 that the API's JSON omits, not an unknown limit, and
+  Service Usage's 24 is not enforced. `familyLimits` now reads empty details as 0 (an entry with no `details` at all
+  still passes to the next), so such a placement is skipped without an insert. #240 is closed and the networks made
+  for its smoke are deleted. C4D is offered in no other US region where the project has a limit above 0 (us-south1 has
+  24 and no C4D machine types), so more fast capacity has to come from a granted raise or from another family. The
+  code of #239 stays: the precedence, the walk's renewal and the bake timeout do not depend on these regions, and their
+  rates are kept for a later grant.
+
 ## Surprises & Discoveries
 
 - 2026-10-21 (CI-opt): the first version of this spec and the owner's first standby question assumed a pool hop for

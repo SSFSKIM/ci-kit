@@ -262,10 +262,11 @@ the walk also knows each placement's limits and skips a full placement without a
 the region's `IN_USE_ADDRESSES` (while egress is external) and `INSTANCES` from regions.get, and the family's vCPUs
 from Cloud Quotas' `CPUS_PER_VM_FAMILY`, read live and cached for 10 min, so a grant that lands is picked up without a
 config change. The family's limit in a region is the first entry, in Cloud Quotas' precedence, that applies there
-(its `applicableLocations` name the region) and has a value: (region, vm_family), then the region's, then the family's,
-then the quota's. With none, the limit is unknown and not checked: the walk inserts, and a refusal closes that family
-there for the rest of the tick (C4D in us-west1 and us-west3 on 2026-11-28, whose only C4D defaults apply to
-europe-west12; Service Usage reports 24 there, which the launcher's account cannot read). What holds them is the tick's own listing (job and bake VMs; a stopped VM
+(its `applicableLocations` name the region): (region, vm_family), then the region's, then the family's, then the
+quota's. An entry whose `details` carry no `value` is a limit of 0, since the API's JSON leaves an int64 zero out: C4D
+in us-west1 and us-west3 on 2026-11-28 had only their region's entry, with empty details, and an insert in us-west1 was
+refused with `Limit: 0.0` (Service Usage's 24 there is not what is enforced). With no applicable entry the limit is
+unknown and not checked: the walk inserts, and a refusal closes that family there for the rest of the tick. What holds them is the tick's own listing (job and bake VMs; a stopped VM
 holds no vCPUs or address, a NAT VM no address) plus what its walks have sent; a refused insert gives its share back,
 and a refusal that still happens closes that limit for the rest of the tick, for every size. Without a read (the
 cache's first read failed), nothing is skipped as full. The tick summary's `full` counts the attempts skipped, by limit.

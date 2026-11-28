@@ -31,10 +31,11 @@ export function regionLimits(body) {
 
 // Each (region, family)'s vCPUs from Cloud Quotas' CPUS_PER_VM_FAMILY quotaInfo, in Cloud Quotas' precedence: the
 // (region, family) entry, else the region's, else the family's, else the quota's (no dimensions). An entry counts only
-// where it applies: its dimensions match and its applicableLocations, when given, name the region; one without a value
-// passes to the next. A value under 0 is unlimited, so no cap; 0 is a cap. No applicable value leaves the limit
-// unknown, so the walk inserts and a refusal closes the family for the tick (2026-11-28: C4D in us-west1 and us-west3,
-// whose region-only entries carry no value and whose family and quota defaults apply to europe-west12 alone).
+// where it applies: its dimensions match and its applicableLocations, when given, name the region. Details without a
+// value are a limit of 0, which the API's JSON leaves out as it does any int64 zero: on 2026-11-28 C4D in us-west1 had
+// only the region's entry, with empty details, and an insert there was refused with "Limit: 0.0 in region us-west1".
+// A value under 0 is unlimited, so no cap. With no applicable entry the limit is unknown, so the walk inserts and a
+// refusal closes the family for the tick.
 // pairs: [[region, family], …].
 export function familyLimits(info, pairs) {
   const entries = info.dimensionsInfos ?? [];
@@ -43,10 +44,10 @@ export function familyLimits(info, pairs) {
     const applies = (e, dims) => {
       const d = e.dimensions ?? {};
       return Object.keys(d).length === dims.length && dims.every((k) => (k === 'region' ? d.region === region : d.vm_family?.toLowerCase() === family))
-        && (!e.applicableLocations || e.applicableLocations.includes(region)) && e.details?.value !== undefined && e.details?.value !== null;
+        && (!e.applicableLocations || e.applicableLocations.includes(region)) && e.details !== null && typeof e.details === 'object';
     };
     const entry = [['region', 'vm_family'], ['region'], ['vm_family'], []].map((dims) => entries.find((e) => applies(e, dims))).find(Boolean);
-    const value = Number(entry?.details?.value);
+    const value = entry ? Number(entry.details.value ?? 0) : NaN;
     if (Number.isFinite(value) && value >= 0) out[`${region}|${family}`] = value;
   }
   return out;
