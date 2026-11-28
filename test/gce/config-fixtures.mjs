@@ -45,5 +45,10 @@ export const NEW_CFG = parse([WEST, CENTRAL]);
 // The eight placements of M6, in its order.
 export const M6_CFG = parse(M6_PLACEMENTS);
 export const TEN_CFG = parse(TEN_PLACEMENTS);
+// The pool since 2026-11-28: M6's five C4D placements, N4D in the same five regions (the same CPU as C4D at 0.96 to
+// 1.12 of its time, the C4D grants full at bursts), then M6's three C3D ones.
+const N4D_MACHINES = { 2: 'n4d-highcpu-2', 4: 'n4d-highcpu-4', 8: 'n4d-highcpu-8', 16: 'n4d-highcpu-16' };
+export const N4D_PLACEMENTS = M6_PLACEMENTS.slice(0, 5).map((p) => ({ ...p, machines: N4D_MACHINES }));
+export const SHIPPED_PLACEMENTS = [...M6_PLACEMENTS.slice(0, 5), ...N4D_PLACEMENTS, ...M6_PLACEMENTS.slice(5)];
 // One region, two machine families: size 2 on E2 with C3D as its next placement, as the pool ran before placements.
 export const ONE_REGION_CFG = parse([E2_CENTRAL, CENTRAL]);
