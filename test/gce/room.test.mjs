@@ -43,24 +43,26 @@ test('each family\'s vCPUs in a region: its own entry, else the quota\'s default
 });
 
 // Cloud Quotas' precedence (configure-dimensions): (region, vm_family), then region, then vm_family, then none; an entry
-// counts only where its applicableLocations say it applies and only when it carries a value.
-test('a family limit resolves in Cloud Quotas\' precedence, where each entry applies, skipping entries without a value', () => {
+// counts only where its applicableLocations say it applies; details without a value are 0 (an int64 zero is not sent).
+test('a family limit resolves in Cloud Quotas\' precedence, where each entry applies; details without a value are 0', () => {
   const info = (...dimensionsInfos) => ({ dimensionsInfos });
   const regionOnly = { dimensions: { region: 'us-west1' }, details: { value: '12' }, applicableLocations: ['us-west1'] };
   const familyOnly = { dimensions: { vm_family: 'C4D' }, details: { value: '24' } };
   const quotaWide = { details: { value: '24' } };
   assert.deepEqual(familyLimits(info(familyOnly, regionOnly), [['us-west1', 'c4d']]), { 'us-west1|c4d': 12 }, 'a region override outranks the family default');
   assert.deepEqual(familyLimits(info({ dimensions: { region: 'us-west1', vm_family: 'C4D' }, details: { value: '50' } }, regionOnly), [['us-west1', 'c4d']]), { 'us-west1|c4d': 50 });
-  assert.deepEqual(familyLimits(info({ dimensions: { vm_family: 'C4D' }, details: {} }, quotaWide), [['us-west1', 'c4d']]), { 'us-west1|c4d': 24 }, 'an entry without a value passes to the next');
+  assert.deepEqual(familyLimits(info({ dimensions: { vm_family: 'C4D' }, details: {} }, quotaWide), [['us-west1', 'c4d']]), { 'us-west1|c4d': 0 }, 'details without a value are a cap of 0, not a fall-through');
+  assert.deepEqual(familyLimits(info({ dimensions: { vm_family: 'C4D' } }, quotaWide), [['us-west1', 'c4d']]), { 'us-west1|c4d': 24 }, 'an entry without details passes to the next');
   assert.deepEqual(familyLimits(info({ ...familyOnly, details: { value: '0' } }, quotaWide), [['us-west1', 'c4d']]), { 'us-west1|c4d': 0 }, '0 is a cap');
   assert.deepEqual(familyLimits(info({ ...familyOnly, details: { value: '-1' } }, quotaWide), [['us-west1', 'c4d']]), {}, '-1 is unlimited, not a fall-through');
   assert.deepEqual(familyLimits(info({ ...familyOnly, applicableLocations: ['europe-west12'] }, { ...quotaWide, applicableLocations: ['us-west4'] }), [['us-west1', 'c4d'], ['us-west4', 'c4d']]),
     { 'us-west4|c4d': 24 }, 'an entry for other locations is not extrapolated');
 });
 
-// As read on 2026-11-28 (trimmed): C4D has no entry of its own in us-west1, the region-only entry has no value, and the
-// family's and the quota's defaults apply to europe-west12 alone. The limit there stays unknown.
-test('C4D in us-west1 as Cloud Quotas reports it: no applicable value, so no cap', () => {
+// As read on 2026-11-28 (trimmed): C4D has no entry of its own in us-west1, the region-only entry has empty details, and
+// the family's and the quota's defaults apply to europe-west12 alone. The limit there is 0: an insert that day was
+// refused with "Quota 'CPUS_PER_VM_FAMILY' exceeded. Limit: 0.0 in region us-west1".
+test('C4D in us-west1 as Cloud Quotas reports it: the region\'s entry without a value caps it at 0', () => {
   const info = { dimensionsInfos: [
     { dimensions: { region: 'us-west4', vm_family: 'C4D' }, details: { value: '50' }, applicableLocations: ['us-west4'] },
     { dimensions: { region: 'us-west1', vm_family: 'C4A' }, details: { value: '24' }, applicableLocations: ['us-west1'] },
@@ -68,7 +70,7 @@ test('C4D in us-west1 as Cloud Quotas reports it: no applicable value, so no cap
     { dimensions: { vm_family: 'C4D' }, details: { value: '24' }, applicableLocations: ['europe-west12'] },
     { details: {}, applicableLocations: ['europe-west12'] },
   ] };
-  assert.deepEqual(familyLimits(info, [['us-west4', 'c4d'], ['us-west1', 'c4d'], ['us-west1', 'c4a']]), { 'us-west4|c4d': 50, 'us-west1|c4a': 24 });
+  assert.deepEqual(familyLimits(info, [['us-west4', 'c4d'], ['us-west1', 'c4d'], ['us-west1', 'c4a'], ['us-south1', 'c4d']]), { 'us-west4|c4d': 50, 'us-west1|c4d': 0, 'us-west1|c4a': 24 }, 'us-south1 has no applicable entry here: unknown');
 });
 
 test('readLimits reads every placement region and the family quota at once; a family\'s own metric comes first', async () => {
