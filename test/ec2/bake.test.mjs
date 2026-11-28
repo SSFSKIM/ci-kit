@@ -252,6 +252,7 @@ test('deployment uploads the whole checkout and budgets each configured account,
   try {
     await Promise.all(['gce','pool/config','bin'].map((p)=>mkdir(join(root,p),{recursive:true})));
     await copyFile(new URL('../../gce/deploy.sh',import.meta.url),join(root,'gce/deploy.sh'));
+    await copyFile(new URL('../../pool/config/gce.json',import.meta.url),join(root,'pool/config/gce.json')); // the GCE share follows its placements
     await writeFile(join(root,'bin/git'),'#!/bin/sh\necho aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n',{mode:0o755});
     await writeFile(join(root,'bin/gcloud'),'#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n',{mode:0o755});
     const deadlines=[];
