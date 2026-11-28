@@ -164,12 +164,16 @@ The pool's placements (spec M6, 2026-10-21), in walk order; C4D's sizes are `c4d
 | 3 | C4D | us-east1 | b, c, d | `ci-kit-us-east1` |
 | 4 | C4D | us-east4 | a, b, c | `ci-kit-us-east4` |
 | 5 | C4D | us-east5 | a, b, c | `ci-kit-us-east5` |
-| 6 | C3D | us-central1 | a, b, c, f | `ci-kit-us-central1` |
-| 7 | C3D | us-east1 | b, c, d | `ci-kit-us-east1` |
-| 8 | C3D | us-east4 | a, b, c | `ci-kit-us-east4` |
+| 6 | C4D | us-west1 | a, b, c | `ci-kit-us-west1` |
+| 7 | C4D | us-west3 | a | `ci-kit-us-west3` |
+| 8 | C3D | us-central1 | a, b, c, f | `ci-kit-us-central1` |
+| 9 | C3D | us-east1 | b, c, d | `ci-kit-us-east1` |
+| 10 | C3D | us-east4 | a, b, c | `ci-kit-us-east4` |
 
-Every zone named offers the placement's machines (`gcloud compute machine-types list`, 2026-10-21). us-south1 and
-us-west2 offer no C4D; us-east5 is C4D only, its C3D grant (24) left unused. How `max_vcpus` follows these
+Every zone named offers the placement's machines and boot disk type (`gcloud compute machine-types list`, 2026-10-21;
+us-west1 and us-west3 with `disk-types list` too, 2026-11-28). us-south1 and us-west2 offer no C4D, and us-west3-b and
+-c none of these sizes; us-east5 is C4D only, its C3D grant (24) left unused. us-west1 and us-west3 joined on
+2026-11-28 for their own default C4D grant, when raises in four regions were refused (ci-kit #237). How `max_vcpus` follows these
 placements is under Quotas and budget.
 
 The order is speed first; reordering is a commit on main, read by the next tick. `placements` is the only form: the
@@ -247,7 +251,7 @@ A launch writes the `launching` row, mints the JIT config (runner name = instanc
 size's machine as spot in each zone of the first placement, then of the next, and so on; then on demand in the same
 order (an attempt two placements share is made once). `ZONE_RESOURCE_POOL_EXHAUSTED*` moves to the next zone, and the
 launcher remembers that zone, machine and provisioning as stocked out for 5 min (in its process, across ticks; a
-restart forgets): with eight placements a size has 26 spot attempts before its first on-demand one, more refusals than
+restart forgets): with ten placements a size has 30 spot attempts before its first on-demand one, more refusals than
 one tick's 45 s holds, so the next ticks skip the zones already refused and reach the rest, then on demand. A walk
 that skips remembered zones and is refused further on renews them, so the walk keeps its progress across ticks
 however many attempts lie ahead (a refusal is 15-21 s, about three a tick); they lapse 5 min after its last refusal. A quota
@@ -580,7 +584,7 @@ the label again before it acts.
 (`network` and each placement's `subnetwork` in `gce.json`: `ci-kit-us-central1`, 10.64.0.0/20, and `ci-kit-us-west4`,
 10.64.16.0/20; M6's new regions take the next free /20s when `gce/deploy.sh network` runs with them, `ci-kit-us-east1`,
 `ci-kit-us-east4` and `ci-kit-us-east5` in that order, 10.64.32.0/20, 10.64.48.0/20 and 10.64.64.0/20 on today's
-network). How a VM reaches GitHub, apt, npm and Docker Hub is `gce.json`'s `egress`, a commit on main read by the
+network; then `ci-kit-us-west1` and `ci-kit-us-west3`, 10.64.80.0/20 and 10.64.96.0/20 by the same rule). How a VM reaches GitHub, apt, npm and Docker Hub is `gce.json`'s `egress`, a commit on main read by the
 next tick (the bake's, by the `gce.json` bundled at its deploy):
 - `"external"`, the default when the key is absent: each VM takes an ephemeral external IPv4, priced on its ledger
   row. Each counts against its region's `IN_USE_ADDRESSES` quota (Quotas and budget), whose refusal is a quota
@@ -1011,11 +1015,17 @@ class 1a run is 50 vCPUs on 6 VMs), so a region of 8 addresses holds about 64 vC
 | us-east1 | C4D 24 + C3D 24 = 48 | 8 | 64 | 48 |
 | us-east4 | C4D 24 + C3D 24 = 48 | 8 | 64 | 48 |
 | us-east5 | C4D 24 | 8 | 64 | 24 |
-| | | | `max_vcpus` | **386** |
+| us-west1 | C4D 24 | 8 | 64 | 24 |
+| us-west3 | C4D 24 | 8 | 64 | 24 |
+| | | | `max_vcpus` | **434** |
 
-386 is under `CPUS-ALL-REGIONS` (512), which bounds every region together. Recompute it when a grant changes: an
+us-west1 and us-west3 as read on 2026-11-28: C4D's 24 is Service Usage's effective limit, not a Cloud Quotas entry that
+applies there, so the launcher checks no C4D limit in them and learns it from a refusal (the room, above);
+`INSTANCES` 24, `HDB-TOTAL-GB` 500 (ten 50 GB disks), no Hyperdisk IOPS or throughput cap. At size 4 the C4D vCPUs
+bind first (six VMs), then the addresses (eight).
+434 is under `CPUS-ALL-REGIONS` (512), which bounds every region together. Recompute it when a grant changes: an
 address raise lifts only the regions whose addresses bind (none today), a family raise its region up to its addresses.
-Under `egress: "nat"` no VM holds an address and the sum is of the family grants alone, the same 386 today. Each region also holds a
+Under `egress: "nat"` no VM holds an address and the sum is of the family grants alone, the same 434 today. Each region also holds a
 Hyperdisk Balanced capacity quota (`HDB-TOTAL-GB`: 4096 in us-west4, us-central1, us-east1 and us-east5; us-east4 still
 500, ten 50 GB boot disks, above its 8 addresses) and `SSD-TOTAL-GB` for pd-balanced (500 in the east regions, ten
 disks). Granted through Cloud Quotas:
