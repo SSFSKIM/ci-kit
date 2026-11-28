@@ -2,12 +2,12 @@
 import { machineCpus } from '../../bake/plan.mjs';
 import { providerRunnerLabels } from './contracts.mjs';
 
-// gcloud compute machine-types describe: C4D highcpu memory is not a fixed ratio.
-export const MEMORY_GIB = { e2: { 2: 2, 4: 4, 8: 8, 16: 16 }, c3d: { 4: 8, 8: 16, 16: 32 }, c4d: { 2: 3, 4: 7, 8: 15, 16: 30 } };
+// gcloud compute machine-types describe: C4D highcpu memory is not a fixed ratio; N4D highcpu is 2 GiB a vCPU (2026-11-28).
+export const MEMORY_GIB = { e2: { 2: 2, 4: 4, 8: 8, 16: 16 }, c3d: { 4: 8, 8: 16, 16: 32 }, c4d: { 2: 3, 4: 7, 8: 15, 16: 30 }, n4d: { 2: 4, 4: 8, 8: 16, 16: 32 } };
 // Source dates of ledger.mjs's existing catalog rates, not a new quote or a pricing-policy input.
 const gcePrice = (family, region) => ({ source: 'gce-catalog',
   at: region === 'us-central1' && ['e2', 'c3d'].includes(family) ? '2026-10-16T00:00:00Z'
-    : region === 'us-west3' ? '2026-11-28T00:00:00Z' : '2026-10-21T00:00:00Z' });
+    : region === 'us-west3' || family === 'n4d' ? '2026-11-28T00:00:00Z' : '2026-10-21T00:00:00Z' });
 const last = (path) => path?.split('/').pop();
 
 /** @returns {import('./contracts.mjs').Candidate} */

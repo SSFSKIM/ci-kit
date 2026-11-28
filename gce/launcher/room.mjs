@@ -105,7 +105,7 @@ export function limitsCache({ read, ttlMs = LIMITS_TTL_MS, now = Date.now, log =
 // rest of the tick: refused(attempt, metric), whatever later releases do. pending: an earlier tick's inserts whose
 // outcome is still unknown and whose VM is not listed ({zone, vcpus, egress}, from the ledger): each holds its region's
 // instance and address, and its vCPUs in each family a placement offers in its zone (its machine is not recorded, so
-// where two families share the zone both count it, the safe side). Null without limits: nothing is skipped, as before
+// where several families share the zone each counts it, the safe side). Null without limits: nothing is skipped, as before
 // admission.
 export function createRoom({ limits, instances, egress, pending = [], placements = [], provider = 'gce', account = null }) {
   if (!limits) return null;

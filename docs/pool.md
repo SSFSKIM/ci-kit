@@ -308,7 +308,7 @@ Cleanup, every tick:
 - a VM older than `max_run_minutes` + 5 is deleted, and an alert opens (Compute Engine should have deleted it);
 - a `ci-kit-gce-*` runner with no VM, more than 5 min after its launch, is unregistered (a crash between the mint and
   the insert);
-- a `ci-kit=gce` disk attached to nothing for 10 min, and a `ci-kit=gce-builder` instance older than 4 h, are
+- a `ci-kit=gce` disk attached to nothing for 10 min, and a `ci-kit=gce-builder` instance older than 6 h, are
   deleted;
 - a `launching` row with no VM and no runner 10 min after its launch is finalized `abandoned`.
 
@@ -621,8 +621,8 @@ A VM short of NAT ports shows as an error entry in the NAT's log (`resource.type
 CI_KIT_COMMIT=$(git rev-parse HEAD) node gce/bake/bake.mjs     # default commit: the kit's main
 ```
 
-1. It deletes builders and smoke VMs any bake left more than 4 h ago (`STALE_MS`, above the GCE share of
-   the bake job's task timeout, 180 min at eight placements, so a bake still running is never swept).
+1. It deletes builders and smoke VMs any bake left more than 6 h ago (`STALE_MS`, above the GCE share of
+   the bake job's task timeout, 180 min at eight placements and 255 at thirteen, so a bake still running is never swept).
 2. It creates `ci-kit-gce-builder-<run id>` (the run id is UTC seconds plus four random characters, so two bakes never
    share one; on demand: `e2-standard-4`, else `n2d-standard-4` when E2 is refused, on `pd-balanced`; the placements
    and their zones in `gce.json` order) from `ubuntu-2404-lts-amd64`. Its startup script (`gce/bake/builder.sh`)
@@ -647,7 +647,7 @@ CI_KIT_COMMIT=$(git rev-parse HEAD) node gce/bake/bake.mjs     # default commit:
    smoke and the real job passed, the image is labelled `ci-kit-ready=true`; the launcher uses only ready images (never
    `getFromFamily`, which would return an unready one). On any failure the bake deletes its own image.
 6. On every exit it deletes its instances, and keeps the two newest ready images (unready images of other runs
-   are dropped once 4 h old). It deletes an image only while that image carries its `ci-kit-run` label: an image
+   are dropped once 6 h old). It deletes an image only while that image carries its `ci-kit-run` label: an image
    insert refused because the name exists leaves the existing image alone.
 
 The Cloud Run job `ci-kit-bake` runs the same script as `ci-kit-launcher@`, at main's head, with the `gce.json` it was
@@ -755,7 +755,7 @@ smoke, not a job's hash comparison: retain both the console and Actions evidence
 **Hourly declaration check (GCE and EC2).** `ci-kit-bake-check` runs the same source as the bake, with
 `CI_KIT_BAKE_IF_STALE=1`, as `ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com`. Its timeout is the bake's
 (60 minutes plus 15 per placement of the `gce.json` it is deployed with, 180 at eight, plus 165 per configured EC2
-account). The GCE share must stay under `STALE_MS` (4 h, so eleven placements at most) or a running bake's VMs look
+account). The GCE share must stay under `STALE_MS` (6 h since 2026-11-28, so nineteen placements at most) or a running bake's VMs look
 stale to the next one. `ci-kit-bake-check-hourly` invokes it at minute 23 of every hour,
 UTC. The weekly bake and manual `ci-kit-bake` executions remain unconditional; their job and weekly cadence are unchanged.
 
@@ -943,7 +943,7 @@ per allocation:
   (written before M3) is left out of that stage.
 - `node gce/tools/boot-sample.mjs --image <name> [--region <r>] [--family <f>] [--machine <m>] [--count 5] [--parallel 2] [--out <dir>]`
   times job VMs from an image through the bake's real-job path (one `bake-check` job per sample in ci-kit-sandbox,
-  on its own JIT runner) in one placement: the first in `--region` (default: any) of `--family` (`c4d`, `c3d`) that
+  on its own JIT runner) in one placement: the first in `--region` (default: any) of `--family` (`c4d`, `n4d`, `c3d`) that
   names `--machine`, so `--region us-central1 --machine c3d-highcpu-4` samples C3D there, not the C4D placement before
   it; on its zones, subnetwork and boot disk type, with `--machine` (default: its size-4 machine). It reports insert accepted → RUNNING → job started, keeps each
   sample's console and `ci-kit/job` report, and gives the median and range of each stage. It shares the pool's quota and stops at the first quota refusal;
@@ -956,7 +956,8 @@ per allocation:
 - `seconds` runs from the VM's creation to its deletion, `$` at the rates in `gce/launcher/ledger.mjs` by region and
   family (c3d and e2 in us-central1, 2026-10-16; c4d in us-west4, and M6's c4d in us-central1, us-east1, us-east4
   and us-east5 and c3d in us-east1 and us-east4, the Cloud Billing catalog on 2026-10-21; c4d in us-west1 on the
-  same Americas SKUs, and us-west3 on the catalog of 2026-11-28; SKU ids beside the table),
+  same Americas SKUs, and us-west3 and n4d in the five pool regions on the catalog of 2026-11-28; SKU ids beside
+  the table),
   its egress (its external IPv4, $0.0025 an hour on spot and $0.005 on demand; or under `nat` its
   hours of its region's Cloud NAT gateway, $0.0014 an hour, the NAT's GB processed and its addresses being per region,
   not per VM, and going on the daily line with M6's counts) and the disk by region and type included (Hyperdisk Balanced with the IOPS and throughput its defaults provision above the free baseline). A

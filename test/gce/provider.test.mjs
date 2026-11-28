@@ -176,7 +176,7 @@ for (const kind of ['boot', 'notice', 'claimed']) test(`${kind}-only bundles nei
 test('orphan cleanup removes only eligible disks and stale builders, not attached disks or job VMs', async () => {
   const { w, provider, row, candidate } = setup();
   await provider.launch(row, candidate, 'jit');
-  const old = new Date(NOW - 5 * 3600_000).toISOString();
+  const old = new Date(NOW - 7 * 3600_000).toISOString(); // past STALE_MS (6 h) for the builder, past 10 min for the disk
   w.g.disks.push({ name: 'orphan', zone: `zones/${candidate.zone}`, labels: { 'ci-kit': 'gce' }, creationTimestamp: old });
   w.g.disks.push({ name: 'foreign', zone: `zones/${candidate.zone}`, labels: {}, creationTimestamp: old });
   w.g.instances.push({ name: 'builder', zone: `zones/${candidate.zone}`, machineType: 'x/c3d-highcpu-4', status: 'TERMINATED',
