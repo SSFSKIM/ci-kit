@@ -284,6 +284,20 @@ test('a cask checksum failure on every try fails the step with Homebrew\'s messa
   assert.equal(installs(other), 1);
 });
 
+test('the refused cask is evicted under its declared tap name, an ambiguous token evicts nothing, and a prompt beside it ends the step', (t) => {
+  const tapped = fixture(t, { cask: ['vendor/tap/app'] });
+  state(tapped, { brewError: CHECKSUM, brewErrorTimes: 1, cache: { 'vendor/tap/app': join(tapped.root, 'app--1.0.dmg') } });
+  successful(tapped.run({ platform: 'darwin' }));
+  assert.deepEqual(tapped.calls().filter((c) => c.args[0] === '--cache' && c.args.length > 1).map((c) => c.args.at(-1)), ['vendor/tap/app']);
+  const twins = fixture(t, { cask: ['a/tap/app', 'b/tap/app'] }, { brewError: CHECKSUM });
+  assert.match(twins.run({ platform: 'darwin' }).stderr, /reports different checksum/);
+  assert.equal(installs(twins), 1);
+  assert.equal(twins.calls().some((c) => c.args[0] === '--cache'), false);
+  const mixed = fixture(t, { cask: ['app', 'privileged-app'] }, { brewError: `${CHECKSUM}\nsudo: a password is required` });
+  assert.match(mixed.run({ platform: 'darwin' }).stderr, /administrator.*manual/i);
+  assert.equal(installs(mixed), 1);
+});
+
 test('a cached download that resolves outside Homebrew\'s cache is left alone, and the checksum failure is still the error', (t) => {
   const f = fixture(t, { cask: ['app'] });
   const cache = join(f.root, 'cache'), outside = join(f.root, 'precious.dmg');

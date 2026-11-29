@@ -180,16 +180,20 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
         await run(executable, ['install', ...(kind === 'cask' ? ['--cask'] : []), ...missing], label, true);
         break;
       } catch (e) {
-        // Homebrew's own words, without the label's package names: a cask called 1password is not a password prompt.
+        // Homebrew's own words, without the label's package names, and its prompts' exact forms: a cask called
+        // 1password is not a password prompt. A prompt ends the step even beside a checksum failure of another cask.
         const said = e.message.startsWith(label) ? e.message.slice(label.length) : e.message;
-        const refused = kind === 'cask' ? unique([...said.matchAll(/Cask ([a-z0-9][\w@+./-]*) \([^)]*\) reports different checksum/g)].map((match) => match[1])) : [];
-        if (kind === 'cask' && !refused.length && /sudo|password|a terminal is required/i.test(said)) {
+        if (kind === 'cask' && /sudo: |\bPassword:|a password is required|a terminal is required/i.test(said)) {
           throw new Error(`cask ${missing.join(', ')} needs an administrator to install it on this machine; perform a manual install. ${e.message}`);
         }
-        if (!refused.length || tries >= CASK_CHECKSUM_TRIES) throw e;
-        try { for (const name of refused) await evictCaskDownload(executable, name); }
+        // Homebrew names the refused cask by its bare token. It is evicted under the declared name (which may carry a
+        // tap) when exactly one missing cask has that token; anything else is not ours to guess, and the failure stands.
+        const tokens = kind === 'cask' ? unique([...said.matchAll(/Cask ([a-z0-9][\w@+.-]*) \([^)]*\) reports different checksum/g)].map((match) => match[1])) : [];
+        const refused = tokens.map((token) => missing.filter((name) => name.split('/').at(-1) === token));
+        if (!tokens.length || refused.some((names) => names.length !== 1) || tries >= CASK_CHECKSUM_TRIES) throw e;
+        try { for (const [name] of refused) await evictCaskDownload(executable, name); }
         catch (cleanup) { throw new Error(`${e.message}\nThe refused download could not be removed for another try: ${cleanup.message}`); }
-        annotation('warning', `ci-kit setup: the download of cask ${refused.join(', ')} failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); it is removed from Homebrew's cache and the install asked again`);
+        annotation('warning', `ci-kit setup: the download of cask ${refused.flat().join(', ')} failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); it is removed from Homebrew's cache and the install asked again`);
       }
     }
     installed.push(...missing.map((name) => `${kind}:${name}`));
