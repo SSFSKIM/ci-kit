@@ -67,7 +67,12 @@ if (name === 'apt-get') {
 if (name === 'brew') {
   if (args[0] === 'info') out = JSON.stringify({formulae: state.formulae ?? [], casks: state.casks ?? []});
   else if (args[0] === 'list') out = state.artifacts ?? '';
-  else if (args[0] === 'install') { err = state.brewError ?? ''; code = err ? 1 : 0; }
+  else if (args[0] === '--cache') out = args.length === 1 ? state.cacheRoot ?? root : (state.cache ?? {})[args.at(-1)] ?? '';
+  else if (args[0] === 'install') {
+    // state.brewErrorTimes: only the first n installs fail (this call is already in the calls file).
+    const installs = fs.readFileSync(path.join(root, 'calls'), 'utf8').trim().split('\\n').map(JSON.parse).filter((c) => c.name === 'brew' && c.args[0] === 'install').length;
+    err = installs > (state.brewErrorTimes ?? Infinity) ? '' : state.brewError ?? ''; code = err ? 1 : 0;
+  }
   if (['list', 'info'].includes(args[0]) && state.queryCode) code = state.queryCode;
 }
 if (name === 'xattr') { code = (state.quarantined ?? []).includes(args.at(-1)) ? 0 : 1; out = code ? '' : '0081;test'; }
@@ -247,6 +252,66 @@ for (const message of ['sudo: a terminal is required to read the password', 'Pas
     assert.match(r.stderr, /cask.*privileged-app.*administrator.*manual/i);
   });
 }
+
+const CHECKSUM = 'Error: Cask app (1.0) reports different checksum: 00aa\napp: Download failed for app.';
+const installs = (f) => f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').length;
+const state = (f, value) => writeFileSync(join(f.root, 'state.json'), JSON.stringify(value));
+test('a cask download that fails its checksum is removed from the cache and asked again, and a later success passes', (t) => {
+  const f = fixture(t, { cask: ['app', 'other'] });
+  const download = join(f.root, 'downloads--app.dmg'), link = join(f.root, 'app--1.0.dmg'), kept = join(f.root, 'other--2.0.dmg');
+  for (const file of [download, kept]) writeFileSync(file, 'archive');
+  symlinkSync(download, link);
+  state(f, { brewError: CHECKSUM, brewErrorTimes: 2, cache: { app: link, other: kept } });
+  const r = f.run({ platform: 'darwin' });
+  successful(r);
+  assert.equal(r.result.installed, 'cask:app cask:other');
+  assert.equal(installs(f), 3);
+  assert.equal(existsSync(download) || existsSync(link), false);
+  assert.equal(existsSync(kept), true, 'only the refused cask loses its download');
+  assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 2 of 3\)/);
+});
+
+test('a cask checksum failure on every try fails the step with Homebrew\'s message, and no other failure is asked again', (t) => {
+  const f = fixture(t, { cask: ['app', '1password'] });
+  state(f, { brewError: CHECKSUM, cache: { app: join(f.root, 'app--1.0.dmg') } }); // nothing cached: Homebrew removed it itself
+  const r = f.run({ platform: 'darwin' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /cask install app, 1password failed.*reports different checksum/s);
+  assert.doesNotMatch(r.stderr, /administrator/);
+  assert.equal(installs(f), 3);
+  const other = fixture(t, { cask: ['app'] }, { brewError: 'Error: No available cask with the name app' });
+  assert.equal(other.run({ platform: 'darwin' }).status, 1);
+  assert.equal(installs(other), 1);
+});
+
+test('the refused cask is evicted under its declared tap name, an ambiguous token evicts nothing, and a prompt beside it ends the step', (t) => {
+  const tapped = fixture(t, { cask: ['vendor/tap/app'] });
+  state(tapped, { brewError: CHECKSUM, brewErrorTimes: 1, cache: { 'vendor/tap/app': join(tapped.root, 'app--1.0.dmg') } });
+  successful(tapped.run({ platform: 'darwin' }));
+  assert.deepEqual(tapped.calls().filter((c) => c.args[0] === '--cache' && c.args.length > 1).map((c) => c.args.at(-1)), ['vendor/tap/app']);
+  const twins = fixture(t, { cask: ['a/tap/app', 'b/tap/app'] }, { brewError: CHECKSUM });
+  assert.match(twins.run({ platform: 'darwin' }).stderr, /reports different checksum/);
+  assert.equal(installs(twins), 1);
+  assert.equal(twins.calls().some((c) => c.args[0] === '--cache'), false);
+  const mixed = fixture(t, { cask: ['app', 'privileged-app'] }, { brewError: `${CHECKSUM}\nsudo: a password is required` });
+  assert.match(mixed.run({ platform: 'darwin' }).stderr, /administrator.*manual/i);
+  assert.equal(installs(mixed), 1);
+});
+
+test('a cached download that resolves outside Homebrew\'s cache is left alone, and the checksum failure is still the error', (t) => {
+  const f = fixture(t, { cask: ['app'] });
+  const cache = join(f.root, 'cache'), outside = join(f.root, 'precious.dmg');
+  mkdirSync(cache);
+  writeFileSync(outside, 'not ours');
+  symlinkSync(outside, join(cache, 'app--1.0.dmg'));
+  state(f, { brewError: CHECKSUM, cacheRoot: cache, cache: { app: join(cache, 'app--1.0.dmg') } });
+  const r = f.run({ platform: 'darwin' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /reports different checksum.*could not be removed.*outside Homebrew's cache/s);
+  assert.equal(existsSync(outside) && existsSync(join(cache, 'app--1.0.dmg')), true);
+  assert.equal(installs(f), 1);
+  assert.doesNotMatch(r.stdout, /::warning::/);
+});
 
 test('a package-manager query failure is not mistaken for an empty image', (t) => {
   const f = fixture(t, { apt: ['zsh'], brew: ['hello'] }, { queryCode: 2 });
