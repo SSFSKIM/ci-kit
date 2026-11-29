@@ -3,7 +3,7 @@
 // the action runs on the runner's own Node, before a project has installed any tooling.
 import { spawn } from 'node:child_process';
 import { readFile, realpath, rm } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseConfig } from '../plan/config.mjs';
@@ -79,6 +79,23 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
       throw new Error(`${label} failed (${result.signal || result.code}): ${result.stderr.trim() || result.stdout.trim()}`);
     }
     return result.stdout;
+  }
+
+  // Removes the one cask's cached download, and only inside Homebrew's cache: the path comes from a subprocess, and
+  // its entry can be a symlink, so the entry and what it points to are both resolved and checked before either goes.
+  async function evictCaskDownload(executable, name) {
+    const lastPath = (text) => lines(text).findLast((line) => line.startsWith('/'));
+    const root = await realpath(lastPath(await run(executable, ['--cache'], 'Homebrew cache directory')) ?? '');
+    const cached = lastPath(await run(executable, ['--cache', '--cask', name], `cask cache path of ${name}`));
+    if (!cached) throw new Error(`Homebrew named no cache path for cask ${name}`);
+    const missingIsNone = (error) => { if (error.code === 'ENOENT') return null; throw error; };
+    const parent = await realpath(dirname(cached)).catch(missingIsNone);
+    if (!parent) return;
+    const paths = unique([join(parent, basename(cached)), await realpath(cached).catch(missingIsNone)].filter(Boolean));
+    for (const path of paths) {
+      if (!path.startsWith(root + sep)) throw new Error(`${path} is outside Homebrew's cache ${root}; nothing removed`);
+    }
+    for (const path of paths) await rm(path, { force: true });
   }
 
   // Filter only the job's package requests, never the declaration used for image identity.
@@ -157,23 +174,22 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
     }
     const missing = names.filter((name) => !present.has(name));
     if (!missing.length) continue;
+    const label = `${kind} install ${missing.join(', ')}`;
     for (let tries = 1; ; tries++) {
       try {
-        await run(executable, ['install', ...(kind === 'cask' ? ['--cask'] : []), ...missing], `${kind} install ${missing.join(', ')}`, true);
+        await run(executable, ['install', ...(kind === 'cask' ? ['--cask'] : []), ...missing], label, true);
         break;
       } catch (e) {
-        if (kind === 'cask' && /sudo|password|a terminal is required/i.test(e.message)) {
+        // Homebrew's own words, without the label's package names: a cask called 1password is not a password prompt.
+        const said = e.message.startsWith(label) ? e.message.slice(label.length) : e.message;
+        const refused = kind === 'cask' ? unique([...said.matchAll(/Cask ([a-z0-9][\w@+./-]*) \([^)]*\) reports different checksum/g)].map((match) => match[1])) : [];
+        if (kind === 'cask' && !refused.length && /sudo|password|a terminal is required/i.test(said)) {
           throw new Error(`cask ${missing.join(', ')} needs an administrator to install it on this machine; perform a manual install. ${e.message}`);
         }
-        if (kind !== 'cask' || tries >= CASK_CHECKSUM_TRIES || !/reports different checksum/i.test(e.message)) throw e;
-        annotation('warning', `ci-kit setup: a cask download failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); its cached download is removed and the install asked again`);
-        for (const name of missing) {
-          // `brew --cache` prints the download's path, which can be a symlink into the downloads directory.
-          const cached = lines((await attempt(executable, ['--cache', '--cask', name], `cask cache path of ${name}`)).stdout).findLast((line) => line.startsWith('/'));
-          if (!cached) continue;
-          const target = await realpath(cached).catch(() => cached);
-          for (const path of unique([cached, target])) await rm(path, { force: true });
-        }
+        if (!refused.length || tries >= CASK_CHECKSUM_TRIES) throw e;
+        try { for (const name of refused) await evictCaskDownload(executable, name); }
+        catch (cleanup) { throw new Error(`${e.message}\nThe refused download could not be removed for another try: ${cleanup.message}`); }
+        annotation('warning', `ci-kit setup: the download of cask ${refused.join(', ')} failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); it is removed from Homebrew's cache and the install asked again`);
       }
     }
     installed.push(...missing.map((name) => `${kind}:${name}`));
