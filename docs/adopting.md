@@ -128,7 +128,9 @@ packages from the Actions cache when the default branch has saved them (see [Pac
 **macOS apps have a first-run exception.** A newly installed app carrying `com.apple.quarantine` is named in a
 warning. It needs a human's first-run approval on that lane before tests can launch it; the action never removes
 quarantine or approves dialogs. A cask installer asking for a password or sudo fails with a message saying it needs
-an administrator and a manual install. It does not prompt interactively.
+an administrator and a manual install. It does not prompt interactively. A cask download that fails its checksum is
+removed from Homebrew's cache and the install is tried again, three times in all: a vendor's redirect can pick a
+mirror holding another file than the one the cask names. The checksum is never skipped.
 
 #### Repositories with their own workflow
 

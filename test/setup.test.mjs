@@ -67,7 +67,12 @@ if (name === 'apt-get') {
 if (name === 'brew') {
   if (args[0] === 'info') out = JSON.stringify({formulae: state.formulae ?? [], casks: state.casks ?? []});
   else if (args[0] === 'list') out = state.artifacts ?? '';
-  else if (args[0] === 'install') { err = state.brewError ?? ''; code = err ? 1 : 0; }
+  else if (args[0] === '--cache') out = (state.cache ?? {})[args.at(-1)] ?? '';
+  else if (args[0] === 'install') {
+    // state.brewErrorTimes: only the first n installs fail (this call is already in the calls file).
+    const installs = fs.readFileSync(path.join(root, 'calls'), 'utf8').trim().split('\\n').map(JSON.parse).filter((c) => c.name === 'brew' && c.args[0] === 'install').length;
+    err = installs > (state.brewErrorTimes ?? Infinity) ? '' : state.brewError ?? ''; code = err ? 1 : 0;
+  }
   if (['list', 'info'].includes(args[0]) && state.queryCode) code = state.queryCode;
 }
 if (name === 'xattr') { code = (state.quarantined ?? []).includes(args.at(-1)) ? 0 : 1; out = code ? '' : '0081;test'; }
@@ -247,6 +252,32 @@ for (const message of ['sudo: a terminal is required to read the password', 'Pas
     assert.match(r.stderr, /cask.*privileged-app.*administrator.*manual/i);
   });
 }
+
+const CHECKSUM = 'Error: Cask app (1.0) reports different checksum: 00aa\napp: Download failed for app.';
+test('a cask download that fails its checksum is removed from the cache and asked again, and a later success passes', (t) => {
+  const f = fixture(t, { cask: ['app'] }, { brewError: CHECKSUM, brewErrorTimes: 2 });
+  const download = join(f.root, 'downloads--app.dmg'), link = join(f.root, 'app--1.0.dmg');
+  writeFileSync(download, 'refused');
+  symlinkSync(download, link);
+  writeFileSync(join(f.root, 'state.json'), JSON.stringify({ brewError: CHECKSUM, brewErrorTimes: 2, cache: { app: link } }));
+  const r = f.run({ platform: 'darwin' });
+  successful(r);
+  assert.equal(r.result.installed, 'cask:app');
+  assert.equal(f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').length, 3);
+  assert.equal(existsSync(download) || existsSync(link), false);
+  assert.match(r.stdout, /::warning::ci-kit setup: a cask download failed its checksum \(try 2 of 3\)/);
+});
+
+test('a cask checksum failure on every try fails the step with Homebrew\'s message, and no other failure is asked again', (t) => {
+  const f = fixture(t, { cask: ['app'] }, { brewError: CHECKSUM });
+  const r = f.run({ platform: 'darwin' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /cask install app failed.*reports different checksum/s);
+  assert.equal(f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').length, 3);
+  const other = fixture(t, { cask: ['app'] }, { brewError: 'Error: No available cask with the name app' });
+  assert.equal(other.run({ platform: 'darwin' }).status, 1);
+  assert.equal(other.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').length, 1);
+});
 
 test('a package-manager query failure is not mistaken for an empty image', (t) => {
   const f = fixture(t, { apt: ['zsh'], brew: ['hello'] }, { queryCode: 2 });

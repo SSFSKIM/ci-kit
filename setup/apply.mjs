@@ -2,7 +2,7 @@
 // Apply a repository's CI environment in a job or a bake. No dependencies beyond the kit's vendored parser:
 // the action runs on the runner's own Node, before a project has installed any tooling.
 import { spawn } from 'node:child_process';
-import { readFile, realpath } from 'node:fs/promises';
+import { readFile, realpath, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -13,6 +13,11 @@ import { setupHash } from './hash.mjs';
 // same bound): a healthy one takes seconds, while each try at a mirror name the resolver cannot answer took 40 s, and
 // an update of them 6-12.5 min. It leaves a slow mirror's index changes two minutes.
 const APT_UPDATE_BOUND_S = 120;
+// A vendor's download address can redirect each request to another mirror, and the mirrors can hold different files
+// under one name (LibreOffice 26.8.3, 2026-11-29: a re-released dmg on some, the file the cask names on the rest), so
+// one request fails the cask's checksum and the next passes it. Homebrew keeps a refused download and would reuse it:
+// it is removed and the install asked again, which asks the redirect anew. The checksum itself is never skipped.
+const CASK_CHECKSUM_TRIES = 3;
 const unique = (list) => [...new Set(list)];
 const lines = (text) => text.split(/\r?\n/).filter(Boolean);
 const escapeMessage = (text) => text.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
@@ -152,13 +157,24 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
     }
     const missing = names.filter((name) => !present.has(name));
     if (!missing.length) continue;
-    try {
-      await run(executable, ['install', ...(kind === 'cask' ? ['--cask'] : []), ...missing], `${kind} install ${missing.join(', ')}`, true);
-    } catch (e) {
-      if (kind === 'cask' && /sudo|password|a terminal is required/i.test(e.message)) {
-        throw new Error(`cask ${missing.join(', ')} needs an administrator to install it on this machine; perform a manual install. ${e.message}`);
+    for (let tries = 1; ; tries++) {
+      try {
+        await run(executable, ['install', ...(kind === 'cask' ? ['--cask'] : []), ...missing], `${kind} install ${missing.join(', ')}`, true);
+        break;
+      } catch (e) {
+        if (kind === 'cask' && /sudo|password|a terminal is required/i.test(e.message)) {
+          throw new Error(`cask ${missing.join(', ')} needs an administrator to install it on this machine; perform a manual install. ${e.message}`);
+        }
+        if (kind !== 'cask' || tries >= CASK_CHECKSUM_TRIES || !/reports different checksum/i.test(e.message)) throw e;
+        annotation('warning', `ci-kit setup: a cask download failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); its cached download is removed and the install asked again`);
+        for (const name of missing) {
+          // `brew --cache` prints the download's path, which can be a symlink into the downloads directory.
+          const cached = lines((await attempt(executable, ['--cache', '--cask', name], `cask cache path of ${name}`)).stdout).findLast((line) => line.startsWith('/'));
+          if (!cached) continue;
+          const target = await realpath(cached).catch(() => cached);
+          for (const path of unique([cached, target])) await rm(path, { force: true });
+        }
       }
-      throw e;
     }
     installed.push(...missing.map((name) => `${kind}:${name}`));
     if (kind === 'cask') {
