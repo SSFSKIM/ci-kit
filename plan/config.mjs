@@ -32,8 +32,13 @@ const PACKAGE_RE = {
 export const hasDeclaration = (setup) => Boolean(setup.script || setup.apt?.length || setup.brew?.length || setup.cask?.length);
 // actions/checkout's depth when setup does not say: the tested commit alone.
 export const DEFAULT_FETCH_DEPTH = 1;
-const GATE_KEYS = ['name', 'run', 'lane', 'image', 'cpus', 'timeout', 'paths', 'on', 'artifacts', 'setup', 'env', 'build_cache'];
+const GATE_KEYS = ['name', 'run', 'lane', 'image', 'cpus', 'timeout', 'paths', 'bases', 'on', 'artifacts', 'setup', 'env', 'build_cache'];
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
+// What cannot be in a branch name (git check-ref-format's main rules), so that a glob copied from paths: is refused
+// rather than matching no branch: whitespace, control characters, ~ ^ : ? * [ \, "..", "@{", "//", a leading or
+// trailing "/" or ".", a leading "-", a segment starting with "." or ending in ".lock".
+const branchProblem = (b) => /[\s\x00-\x1f\x7f~^:?*[\\]/.test(b) || b.includes('..') || b.includes('@{') || b.includes('//')
+  || /^[-/.]|[/.]$/.test(b) || b.split('/').some((seg) => seg.startsWith('.') || seg.endsWith('.lock')) || b === '@';
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // The kit sets CI_KIT_BASE, CI_KIT_HEAD, CI_KIT_RUN... in gate steps; a gate's env must not shadow or be shadowed by them.
 const KIT_ENV_RE = /^CI_KIT_/;
@@ -146,6 +151,17 @@ function readGate(raw, index, seen, isPrivate, errors) {
     }
   }
 
+  // Exact branch names (no globs): on a pull request, the gate runs only when the PR's base is one of them.
+  let bases = null;
+  if (raw.bases !== undefined) {
+    if (!isStringList(raw.bases) || raw.bases.length === 0) err('bases: must be a non-empty list of branch names');
+    else {
+      const bad = raw.bases.filter(branchProblem);
+      if (bad.length > 0) err(`bases: not a branch name (exact names, no globs): ${bad.join(', ')}`);
+      else bases = raw.bases;
+    }
+  }
+
   let on = [...EVENTS];
   if (raw.on !== undefined) {
     if (!Array.isArray(raw.on)) err('on: must be a list');
@@ -191,7 +207,7 @@ function readGate(raw, index, seen, isPrivate, errors) {
     }
   }
 
-  return { name: raw.name, run: raw.run, lane, image, cpus, timeout, paths, on, artifacts, setup, env, build_cache: buildCache };
+  return { name: raw.name, run: raw.run, lane, image, cpus, timeout, paths, bases, on, artifacts, setup, env, build_cache: buildCache };
 }
 
 // `isPrivate` is the repo's visibility (the event payload's repository.private): pool and mac lanes are private-only.

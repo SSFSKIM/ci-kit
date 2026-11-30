@@ -181,3 +181,33 @@ test('planOutput warms the package cache on the default branch for a hosted gate
     'self-hosted lanes bake their packages, and macOS installs no apt');
   assert.deepEqual(planOutput(config, [], { cacheWrite: true }).apt_warm, [], 'no apt declared');
 });
+
+test('bases: on a PR, a gate runs only into a listed base branch, by exact name', () => {
+  const c = parseConfig(`
+version: 1
+gates:
+  - {name: mac, run: x, lane: hosted-macos, bases: [main, release]}
+  - {name: docs, run: y, paths: ["docs/**"], bases: [main]}
+  - {name: unit, run: z}
+`, { isPrivate: false });
+  assert.deepEqual(names(selectGates(c, { event: 'pr', changedFiles: ['docs/a.md'], base: 'main' })), ['mac', 'docs', 'unit']);
+  assert.deepEqual(names(selectGates(c, { event: 'pr', changedFiles: ['docs/a.md'], base: 'release' })), ['mac', 'unit']);
+  assert.deepEqual(names(selectGates(c, { event: 'pr', changedFiles: ['docs/a.md'], base: 'feature/x' })), ['unit']);
+  assert.deepEqual(names(selectGates(c, { event: 'pr', changedFiles: ['docs/a.md'], base: 'mai' })), ['unit']);
+  // paths still applies on a listed base.
+  assert.deepEqual(names(selectGates(c, { event: 'pr', changedFiles: ['src/a.js'], base: 'main' })), ['mac', 'unit']);
+});
+
+test('bases does not filter a ci/** ref, a dispatch, an explicit list or a build cache seed', () => {
+  const c = parseConfig(`
+version: 1
+gates:
+  - {name: mac, run: x, lane: hosted-macos, bases: [main]}
+  - {name: img, run: y, build_cache: gha, bases: [main]}
+`, { isPrivate: false });
+  assert.deepEqual(names(selectGates(c, { event: 'ci-ref', changedFiles: ['a'], base: 'other' })), ['mac', 'img']);
+  assert.deepEqual(names(selectGates(c, { event: 'dispatch', base: 'other' })), ['mac', 'img']);
+  assert.deepEqual(names(selectGates(c, { event: 'ci-ref', explicit: ['mac'] })), ['mac']);
+  assert.deepEqual(names(selectGates(c, { event: 'schedule' })), ['img']);
+  assert.deepEqual(names(selectGates(c, { event: 'push', changedFiles: ['a'] })), ['img']);
+});

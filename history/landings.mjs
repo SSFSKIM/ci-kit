@@ -119,14 +119,14 @@ export function prOfMessage(message) {
 
 const excluded = (policy, path) => policy.exclude.some((x) => path.startsWith(x)) && !(policy.except ?? []).some((x) => path.startsWith(x));
 
-// The gates ci-kit's own planner requires of a pull request with these paths, from the config at `commit`; null when
+// The gates ci-kit's own planner requires of a pull request into `base` with these paths, from the config at `commit`; null when
 // the config is absent or refused. A config's lanes are not checked against the repository's visibility: they decide
 // where a gate runs, not whether it is selected.
-function plannedGates(mirror, commit, paths) {
+function plannedGates(mirror, commit, paths, base) {
   const text = mirror.fileAt(commit, '.github/ci-kit.yml');
   if (text === null) return null;
   try {
-    return selectGates(parseConfig(text, { isPrivate: true }), { event: 'pr', changedFiles: paths }).map((g) => g.name);
+    return selectGates(parseConfig(text, { isPrivate: true }), { event: 'pr', changedFiles: paths, base }).map((g) => g.name);
   } catch {
     return null;
   }
@@ -152,7 +152,7 @@ export function landingLine(event, { entry, mirror, index, pulls }) {
     }
   }
   if (line.paths === null) return line;
-  line.required = entry.required ?? plannedGates(mirror, before ?? event.after, line.paths);
+  line.required = entry.required ?? plannedGates(mirror, before ?? event.after, line.paths, entry.default_branch);
   line.exempt = Boolean(entry.path_policy) && line.paths.length > 0 && line.paths.every((p) => excluded(entry.path_policy, p));
   if (line.exempt || line.required?.length === 0) line.exact = 'exempt';
   else if (line.required) {
