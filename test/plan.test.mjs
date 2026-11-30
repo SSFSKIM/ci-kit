@@ -63,6 +63,7 @@ function plan(env) {
       CI_KIT_PRIVATE: 'false',
       CI_KIT_BASE: base,
       CI_KIT_HEAD: head,
+      CI_KIT_BASE_REF: 'main',
       CI_KIT_GATES: '',
       CI_KIT_HEAD_MESSAGE: '',
       ...env,
@@ -229,4 +230,25 @@ test('a PR without a base is refused rather than guessed', () => {
   const r = plan({ CI_KIT_EVENT: 'pr', CI_KIT_BASE: '' });
   assert.equal(r.code, 2);
   assert.match(r.err, /^ci-kit: CI_KIT_BASE and CI_KIT_HEAD are required for event pr/);
+});
+
+test('a gate with bases runs on a PR into a listed base only; pushes and dispatches are not filtered', () => {
+  const dir = join(repo, 'bases-config');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'ci-kit.yml'), `version: 1
+gates:
+  - {name: mac, run: x, lane: hosted-macos, bases: [main]}
+  - {name: unit, run: y}
+`);
+  const env = { CI_KIT_CONFIG: 'bases-config/ci-kit.yml' };
+  assert.deepEqual(plan({ ...env, CI_KIT_EVENT: 'pr' }).json.gates.map((g) => g.name), ['mac', 'unit']);
+  assert.deepEqual(plan({ ...env, CI_KIT_EVENT: 'pr', CI_KIT_BASE_REF: 'integration' }).json.gates.map((g) => g.name), ['unit']);
+  assert.deepEqual(plan({ ...env, CI_KIT_EVENT: 'ci-ref', CI_KIT_BASE_REF: '' }).json.gates.map((g) => g.name), ['mac', 'unit']);
+  assert.deepEqual(plan({ ...env, CI_KIT_EVENT: 'dispatch', CI_KIT_BASE: '', CI_KIT_BASE_REF: '' }).json.gates.map((g) => g.name), ['mac', 'unit']);
+});
+
+test('a PR without its base branch is refused rather than guessed', () => {
+  const r = plan({ CI_KIT_EVENT: 'pr', CI_KIT_BASE_REF: '' });
+  assert.equal(r.code, 2);
+  assert.match(r.err, /^ci-kit: CI_KIT_BASE_REF is required for event pr/);
 });

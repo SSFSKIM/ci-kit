@@ -72,6 +72,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           PUSH_BEFORE: ${{ github.event.before }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           CI_KIT_CONFIG: .github/ci-kit.yml
@@ -83,7 +84,7 @@ jobs:
           set -uo pipefail
           fail() { echo "::error::${1//%/%25}"; exit 2; }
           case $EVENT_NAME in
-            pull_request) export CI_KIT_EVENT=pr CI_KIT_BASE=$PR_BASE CI_KIT_HEAD=$PR_HEAD ;;
+            pull_request) export CI_KIT_EVENT=pr CI_KIT_BASE=$PR_BASE CI_KIT_HEAD=$PR_HEAD CI_KIT_BASE_REF=$PR_BASE_REF ;;
             push)
               if [[ $GITHUB_REF == refs/heads/ci/* ]]; then
                 base=$(git rev-parse --verify "origin/$DEFAULT_BRANCH") || fail "ci-kit: no default branch origin/$DEFAULT_BRANCH to diff against"

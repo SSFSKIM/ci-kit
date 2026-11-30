@@ -68,7 +68,9 @@ function plan(env) {
   // The build cache is written on the default branch only: every run reads that branch's entries, while what another
   // ref writes is read by nothing but that ref's own later runs.
   const cacheWrite = Boolean(env.CI_KIT_DEFAULT_BRANCH) && env.CI_KIT_REF === `refs/heads/${env.CI_KIT_DEFAULT_BRANCH}`;
-  const selected = selectGates(config, { event, explicit, explicitSource, changedFiles: changed });
+  // A pull request's base branch, which a gate's bases filters by.
+  if (event === 'pr' && !env.CI_KIT_BASE_REF) throw new ConfigError(['CI_KIT_BASE_REF is required for event pr']);
+  const selected = selectGates(config, { event, explicit, explicitSource, changedFiles: changed, base: env.CI_KIT_BASE_REF });
   return planOutput(config, selected, { cacheWrite });
 }
 

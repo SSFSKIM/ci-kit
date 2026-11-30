@@ -91,6 +91,7 @@ gates:                      # non-empty, unless setup declares packages or a scr
     cpus: 4                 # pool only; one of 2 4 8 16; default 4
     timeout: 15             # minutes; default 30; max 360
     paths: ["src/**"]       # optional; selection filter for pr and ci-ref
+    bases: [main]           # optional; on a pr, run only when its base branch is listed (exact names)
     on: [pr, ci-ref, dispatch]       # optional; default all three
     artifacts: ["test-results/**"]   # optional; uploaded when the gate fails
     setup: true             # optional; false skips the shared setup
@@ -233,6 +234,10 @@ queued job (`ci-gate` prints `WAIT` after 2 minutes). Inside the job, `nproc` re
    - Bracket expressions (`[...]`), backslash escapes, braces (`{a,b}`), a leading `!` or `/`, and an empty pattern
      are config errors, naming the gate and `paths[<i>]`, rather than patterns that might silently select nothing.
      List alternatives as separate patterns instead.
+   - `bases` lists branch names, exact (no globs). On a PR, a gate with `bases` runs only when the PR's base branch
+     is one of them, and is otherwise left out as a `paths` miss is. A `ci/**` push, a dispatch and the build cache's
+     seeds are not filtered by it. It suits a costly gate (a `hosted-macos` one, whose runners the account shares)
+     that is required only of pull requests into the default branch.
 3. **The build cache's seeds.** For a caller that adds them (see [Build cache](#build-cache)), a `schedule` plans every
    gate with `build_cache`, whatever its `paths` and `on`, and a push to the default branch the ones whose `paths` it
    changed (all of them when the branch has no earlier tip to diff against). Neither plans any other gate.
