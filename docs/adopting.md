@@ -228,8 +228,9 @@ has none, so deleting the repository's copy then exposes the organization's.
 
 - `CI_KIT_CONTROL_RUNS_ON`: JSON for `runs-on`, used for `plan` and `verdict` in place of the `control-runs-on`
   input. `'"ubuntu-latest"'` brings back the default.
-- `CI_KIT_POOL_FALLBACK=hosted`: every `pool` gate runs as a `hosted` gate would (`ubuntu-latest`, the same setup
-  steps and package cache), with its `timeout` doubled up to 360 minutes, and no pool VM is requested. Other lanes
+- `CI_KIT_POOL_FALLBACK=hosted`: every `pool` gate runs as a `hosted` gate would (the same setup steps and package cache),
+  on `ubuntu-24.04`, the pool image's release, so an apt set written for the pool still resolves (`ubuntu-latest`
+  is 26.04), with its `timeout` doubled up to 360 minutes, and no pool VM is requested. Other lanes
   are unchanged; any other value fails the plan.
 
 Setting them moves nothing already queued: a job waiting on the pool keeps its labels. And only a new plan reads

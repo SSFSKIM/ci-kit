@@ -198,9 +198,9 @@ gates:
   const off = planOutput(c, c.gates);
   const on = planOutput(c, c.gates, { poolFallback: true });
   assert.deepEqual(on.gates.map((g) => [g.name, g.runs_on, g.timeout]), [
-    ['big', ['ubuntu-latest'], 90],
-    ['long', ['ubuntu-latest'], 360],
-    ['bare', ['ubuntu-latest'], 60],
+    ['big', ['ubuntu-24.04'], 90],
+    ['long', ['ubuntu-24.04'], 360],
+    ['bare', ['ubuntu-24.04'], 60],
     ['unit', ['ubuntu-latest'], 30],
     ['mac', ['self-hosted', 'macOS', 'ARM64', 'ci-kit-mac'], 30],
   ]);

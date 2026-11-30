@@ -130,7 +130,7 @@ test('CI_KIT_POOL_FALLBACK=hosted plans the pool gate on the hosted runner and n
   assert.equal(r.code, 0, r.err);
   assert.equal(r.json.pool, false);
   assert.deepEqual(r.json.pool_fallback, ['big']);
-  assert.deepEqual(r.json.gates[0].runs_on, ['ubuntu-latest']);
+  assert.deepEqual(r.json.gates[0].runs_on, ['ubuntu-24.04']);
   assert.equal(r.json.gates[0].timeout, 60);
   // Empty is unset: a repository variable deleted, or never set, reads as empty.
   assert.equal(plan({ CI_KIT_EVENT: 'ci-ref', CI_KIT_CONFIG: 'pool-config/ci-kit.yml', CI_KIT_PRIVATE: 'true', CI_KIT_POOL_FALLBACK: '' }).json.pool, true);
