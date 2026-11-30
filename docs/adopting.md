@@ -241,6 +241,9 @@ it to end, then rerun all of its jobs:
 gh variable set CI_KIT_CONTROL_RUNS_ON --body '"ubuntu-latest"'
 gh variable set CI_KIT_POOL_FALLBACK --body hosted
 gh run cancel <run-id>   # an open PR's run that is waiting on the pool
+# its verdict job runs always(), so it stays queued on the pool and the run never ends, holding the PR's concurrency
+# group (a new run of the PR then waits as pending); if the run still shows queued after the cancel:
+gh api -X POST repos/<owner>/<repo>/actions/runs/<run-id>/force-cancel
 gh run rerun <run-id>    # once it has ended; all jobs, not --failed or --job (or push again)
 # once the pool is back:
 gh variable delete CI_KIT_CONTROL_RUNS_ON
