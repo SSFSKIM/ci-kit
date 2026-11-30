@@ -11,6 +11,8 @@ on:
       # A private repository whose account cannot start hosted jobs (no minutes left, a failed payment) has both
       # refused before any gate is planned, so every run is red whatever lane its gates are on; it names its
       # self-hosted runners here, e.g. '["self-hosted","ci-kit-pool","cpus-2"]' (docs/adopting.md, "The workflow").
+      # The caller's repository variable CI_KIT_CONTROL_RUNS_ON, when set, wins over it: the outage switch
+      # (docs/adopting.md, "When the pool is down"), which a re-run of an open PR's run reads without a file change.
       control-runs-on:
         type: string
         required: false
@@ -27,7 +29,7 @@ concurrency:
 jobs:
   plan:
     name: plan
-    runs-on: ${{ fromJSON(inputs.control-runs-on) }}
+    runs-on: ${{ fromJSON(vars.CI_KIT_CONTROL_RUNS_ON || inputs.control-runs-on) }}
     timeout-minutes: 10
     outputs:
       gates: ${{ steps.plan.outputs.gates }}
@@ -80,9 +82,15 @@ jobs:
           CI_KIT_GATES: ${{ github.event.inputs.gates }}
           CI_KIT_HEAD_MESSAGE: ${{ github.event.head_commit.message }}
           CI_KIT_TOKEN: ${{ github.token }}
+          # The outage switch (docs/adopting.md, "When the pool is down"): the caller's repository variables.
+          CI_KIT_POOL_FALLBACK: ${{ vars.CI_KIT_POOL_FALLBACK }}
+          CONTROL_RUNS_ON: ${{ vars.CI_KIT_CONTROL_RUNS_ON }}
         run: |
           set -uo pipefail
           fail() { echo "::error::${1//%/%25}"; exit 2; }
+          if [[ -n $CONTROL_RUNS_ON ]]; then
+            echo "**ci-kit outage fallback:** plan and verdict run on \`$CONTROL_RUNS_ON\` (repository variable CI_KIT_CONTROL_RUNS_ON)" >> "$GITHUB_STEP_SUMMARY"
+          fi
           case $EVENT_NAME in
             pull_request) export CI_KIT_EVENT=pr CI_KIT_BASE=$PR_BASE CI_KIT_HEAD=$PR_HEAD CI_KIT_BASE_REF=$PR_BASE_REF ;;
             push)
@@ -131,6 +139,10 @@ jobs:
             exit "$status"
           fi
           jq . "$RUNNER_TEMP/plan.json"
+          moved=$(jq -r '.pool_fallback | join(", ")' "$RUNNER_TEMP/plan.json")
+          if [[ -n $CI_KIT_POOL_FALLBACK ]]; then
+            echo "**ci-kit outage fallback:** pool gates run on the hosted runner, timeout doubled (repository variable CI_KIT_POOL_FALLBACK=$CI_KIT_POOL_FALLBACK); moved: ${moved:-none selected}" >> "$GITHUB_STEP_SUMMARY"
+          fi
           {
             echo "gates=$(jq -c .gates "$RUNNER_TEMP/plan.json")"
             echo "count=$(jq '.gates | length' "$RUNNER_TEMP/plan.json")"
@@ -497,7 +509,7 @@ jobs:
     name: verdict
     needs: [plan, gate]
     if: always()
-    runs-on: ${{ fromJSON(inputs.control-runs-on) }}
+    runs-on: ${{ fromJSON(vars.CI_KIT_CONTROL_RUNS_ON || inputs.control-runs-on) }}
     timeout-minutes: 5
     steps:
       - name: Verdict

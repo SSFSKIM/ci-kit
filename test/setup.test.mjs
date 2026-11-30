@@ -419,7 +419,7 @@ test('the gates workflow applies only actual declarations and respects setup fal
 test('a setup-only file produces a successful empty plan', () => {
   const config = parseConfig('version: 1\nsetup: {apt: [cowsay]}', { isPrivate: false });
   const { apt_cache: key, ...plan } = planOutput(config, config.gates);
-  assert.deepEqual(plan, { gates: [], pool: false, note: 'no gates selected', cache_write: false, apt_warm: [] });
+  assert.deepEqual(plan, { gates: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: false, apt_warm: [] });
   assert.match(key, /^[a-f0-9]{16}$/);
 });
 

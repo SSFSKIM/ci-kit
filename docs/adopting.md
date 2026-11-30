@@ -218,6 +218,45 @@ A `pool` gate needs the repo served by the launcher and the `ci-kit-runners` App
 needed in the caller. See [pool.md](pool.md#using-the-pool-from-a-repo). The launcher provisions a VM for the
 queued job (`ci-gate` prints `WAIT` after 2 minutes). Inside the job, `nproc` reports the allocated vCPUs.
 
+#### When the pool is down
+
+Two repository variables move a repository off the pool while it is down, with no file change, so an open pull
+request's run picks them up when it is re-run (its plan reads its own head's files, which an edit to the default
+branch does not reach). Variables are read when a job starts, from the caller's repository; deleting them restores
+the lanes the config names. A variable of the same name set on the organization is inherited when the repository
+has none, so deleting the repository's copy then exposes the organization's.
+
+- `CI_KIT_CONTROL_RUNS_ON`: JSON for `runs-on`, used for `plan` and `verdict` in place of the `control-runs-on`
+  input. `'"ubuntu-latest"'` brings back the default.
+- `CI_KIT_POOL_FALLBACK=hosted`: every `pool` gate runs as a `hosted` gate would (`ubuntu-latest`, the same setup
+  steps and package cache), with its `timeout` doubled up to 360 minutes, and no pool VM is requested. Other lanes
+  are unchanged; any other value fails the plan.
+
+Setting them moves nothing already queued: a job waiting on the pool keeps its labels. And only a new plan reads
+them: a rerun of failed jobs or of one job reuses the run's old plan, pool labels included, and so do the pool
+launcher's own reruns after a preemption, which rerun one job or the failed ones. So cancel the stuck run, wait for
+it to end, then rerun all of its jobs:
+
+```sh
+gh variable set CI_KIT_CONTROL_RUNS_ON --body '"ubuntu-latest"'
+gh variable set CI_KIT_POOL_FALLBACK --body hosted
+gh run cancel <run-id>   # an open PR's run that is waiting on the pool
+gh run rerun <run-id>    # once it has ended; all jobs, not --failed or --job (or push again)
+# once the pool is back:
+gh variable delete CI_KIT_CONTROL_RUNS_ON
+gh variable delete CI_KIT_POOL_FALLBACK
+```
+
+The switch removes the workflow's dependency on the pool, not the pool's own activity: the launcher's pre-launch
+(`gce/launcher/prelaunch.mjs`) still starts VMs for a served repository's runs from the shape of its recent runs, if
+the pool is up, and the idle rule removes them when no job comes.
+
+The plan's summary says when either applies and which gates it moved. A moved gate loses what the pool gives: the
+cores it named (a private repository's `ubuntu-latest` has 2 vCPUs, a public one's 4), the per-repository image
+with `setup` already applied (the setup step installs the packages at job time instead), the pool image's Electron
+and X libraries beyond what GitHub's image carries, and the VM's warm caches (npm, pnpm, Playwright, Electron).
+Hosted jobs in a private repository are billed minutes.
+
 ### Which gates run
 
 1. **An explicit list wins.** On a dispatch, the `gates` input; on a `ci/**` push, the head commit's `CI-Gates: a,b`

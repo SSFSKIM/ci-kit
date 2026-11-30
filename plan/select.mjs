@@ -53,13 +53,21 @@ export function selectGates(config, { event, explicit = null, explicitSource = '
     && (event !== 'pr' || intoBase(g, base)));
 }
 
+// The outage switch (docs/adopting.md, "When the pool is down"): with poolFallback, a pool gate is planned as a hosted
+// one, its timeout doubled (the hosted box is smaller than the pool's), within GitHub's 360-minute job bound.
+const MAX_TIMEOUT = 360;
+const fallback = (gate) => ({ ...gate, lane: 'hosted', cpus: null, timeout: Math.min(gate.timeout * 2, MAX_TIMEOUT) });
+
 // cacheWrite: whether the build_cache gates write the cache as well as read it (plan.mjs decides). It is the package
 // cache's rule too: apt_warm, the declared apt set the warm job downloads, is empty off the default branch, and when no
 // hosted Linux gate applies the shared setup (self-hosted lanes bake their packages into the image).
-export function planOutput(config, selected, { cacheWrite = false } = {}) {
-  const readers = config.gates.some((g) => g.lane === 'hosted' && g.setup);
+// poolFallback: every pool gate runs as a hosted gate; pool_fallback names the selected ones it moved.
+export function planOutput(config, selected, { cacheWrite = false, poolFallback = false } = {}) {
+  const place = (g) => (poolFallback && g.lane === 'pool' ? fallback(g) : g);
+  const placed = selected.map(place);
+  const readers = config.gates.map(place).some((g) => g.lane === 'hosted' && g.setup);
   return {
-    gates: selected.map((g) => ({
+    gates: placed.map((g) => ({
       name: g.name,
       run: g.run,
       runs_on: RUNS_ON[g.lane](g),
@@ -69,7 +77,8 @@ export function planOutput(config, selected, { cacheWrite = false } = {}) {
       env: g.env,
       build_cache: g.build_cache,
     })),
-    pool: selected.some((g) => g.lane === 'pool'),
+    pool: placed.some((g) => g.lane === 'pool'),
+    pool_fallback: poolFallback ? selected.filter((g) => g.lane === 'pool').map((g) => g.name) : [],
     note: selected.length === 0 ? 'no gates selected' : '',
     cache_write: cacheWrite,
     apt_cache: aptCacheKey(config.setup.apt),
