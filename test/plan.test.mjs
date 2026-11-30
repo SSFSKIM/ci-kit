@@ -247,8 +247,12 @@ gates:
   assert.deepEqual(plan({ ...env, CI_KIT_EVENT: 'dispatch', CI_KIT_BASE: '', CI_KIT_BASE_REF: '' }).json.gates.map((g) => g.name), ['mac', 'unit']);
 });
 
-test('a PR without its base branch is refused rather than guessed', () => {
-  const r = plan({ CI_KIT_EVENT: 'pr', CI_KIT_BASE_REF: '' });
+test('a PR without its base branch is refused when a gate has bases, and planned as before when none has', () => {
+  const r = plan({ CI_KIT_EVENT: 'pr', CI_KIT_BASE_REF: '', CI_KIT_CONFIG: 'bases-config/ci-kit.yml' });
   assert.equal(r.code, 2);
-  assert.match(r.err, /^ci-kit: CI_KIT_BASE_REF is required for event pr/);
+  assert.match(r.err, /^ci-kit: CI_KIT_BASE_REF is required for event pr when a gate has bases/);
+  // A caller whose Plan step does not pass CI_KIT_BASE_REF, with no bases in its config.
+  const old = plan({ CI_KIT_EVENT: 'pr', CI_KIT_BASE_REF: undefined });
+  assert.equal(old.code, 0, old.err);
+  assert.deepEqual(old.json.gates.map((g) => g.name), ['unit', 'lib']);
 });

@@ -128,6 +128,8 @@ const rejected = [
   ['an empty bases list', 'version: 1\ngates:\n  - {name: a, run: x, bases: []}\n', /^gate "a": bases: must be a non-empty list of branch names$/],
   ['an empty branch name in bases', 'version: 1\ngates:\n  - {name: a, run: x, bases: [main, ""]}\n', /^gate "a": bases: must be a non-empty list of branch names$/],
   ['a non-string branch in bases', 'version: 1\ngates:\n  - {name: a, run: x, bases: [1]}\n', /^gate "a": bases: must be a non-empty list of branch names$/],
+  ...['release/*', 'v?', '[ab]', 'my branch', 'a~1', 'a^', 'a:b', 'a..b', '/main', 'main/', '-main', 'a//b', '.hidden', 'a.lock', 'a\\b']
+    .map((b) => [`a bases entry that is not a branch name (${b})`, `version: 1\ngates:\n  - {name: a, run: x, bases: [main, ${JSON.stringify(b)}]}\n`, /^gate "a": bases: not a branch name \(exact names, no globs\): /]),
   ['an unknown event', 'version: 1\ngates:\n  - {name: a, run: x, on: [push]}\n', /^gate "a": on: "push" is not one of pr, ci-ref, dispatch/],
   ['an empty on list', 'version: 1\ngates:\n  - {name: a, run: x, on: []}\n', /^gate "a": on: must list at least one/],
   ['artifacts not a list', 'version: 1\ngates:\n  - {name: a, run: x, artifacts: 1}\n', /^gate "a": artifacts: must be a list of strings/],
@@ -200,3 +202,8 @@ for (const [key, values] of Object.entries({
     assert.ok(messages.some((m) => m.startsWith(`setup.${key}:`)), messages.join('\n'));
   });
 }
+
+test('bases accepts ordinary branch names', () => {
+  const c = parseConfig('version: 1\ngates:\n  - {name: a, run: x, bases: [main, release/2.x, feature/a-b_c, v1.2]}\n', pub);
+  assert.deepEqual(c.gates[0].bases, ['main', 'release/2.x', 'feature/a-b_c', 'v1.2']);
+});
