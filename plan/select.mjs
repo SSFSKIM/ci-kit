@@ -4,7 +4,7 @@ import { matchesAny } from './glob.mjs';
 import { aptCacheKey } from '../setup/hash.mjs';
 
 const RUNS_ON = {
-  hosted: () => ['ubuntu-latest'],
+  hosted: (gate) => [gate.image ?? 'ubuntu-latest'],
   'hosted-macos': (gate) => [gate.image ?? 'macos-latest'],
   pool: (gate) => ['self-hosted', 'ci-kit-pool', `cpus-${gate.cpus}`],
   mac: () => ['self-hosted', 'macOS', 'ARM64', 'ci-kit-mac'],
@@ -55,8 +55,11 @@ export function selectGates(config, { event, explicit = null, explicitSource = '
 
 // The outage switch (docs/adopting.md, "When the pool is down"): with poolFallback, a pool gate is planned as a hosted
 // one, its timeout doubled (the hosted box is smaller than the pool's), within GitHub's 360-minute job bound.
+// It runs on ubuntu-24.04, the release the pool's job image is built on, not ubuntu-latest: a repository's declared apt
+// set is written for the pool's release, and ubuntu-latest moved to 26.04, where postgresql-16 is not to be had.
 const MAX_TIMEOUT = 360;
-const fallback = (gate) => ({ ...gate, lane: 'hosted', cpus: null, timeout: Math.min(gate.timeout * 2, MAX_TIMEOUT) });
+const FALLBACK_IMAGE = 'ubuntu-24.04';
+const fallback = (gate) => ({ ...gate, lane: 'hosted', image: FALLBACK_IMAGE, cpus: null, timeout: Math.min(gate.timeout * 2, MAX_TIMEOUT) });
 
 // cacheWrite: whether the build_cache gates write the cache as well as read it (plan.mjs decides). It is the package
 // cache's rule too: apt_warm, the declared apt set the warm job downloads, is empty off the default branch, and when no
