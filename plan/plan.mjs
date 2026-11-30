@@ -44,6 +44,12 @@ function plan(env) {
   } catch {
     throw new ConfigError([`no config at ${configPath}`]);
   }
+  // The outage switch (docs/adopting.md, "When the pool is down"), the CI_KIT_POOL_FALLBACK repository variable. A value
+  // it does not know fails the plan rather than leave the gates queued for a pool that is down.
+  const poolFallback = env.CI_KIT_POOL_FALLBACK ?? '';
+  if (poolFallback !== '' && poolFallback !== 'hosted') {
+    throw new ConfigError([`CI_KIT_POOL_FALLBACK must be hosted or unset, not "${poolFallback}"`]);
+  }
   const config = parseConfig(text, { isPrivate: env.CI_KIT_PRIVATE === 'true' });
 
   let explicit = null;
@@ -74,7 +80,7 @@ function plan(env) {
     throw new ConfigError(['CI_KIT_BASE_REF is required for event pr when a gate has bases']);
   }
   const selected = selectGates(config, { event, explicit, explicitSource, changedFiles: changed, base: env.CI_KIT_BASE_REF });
-  return planOutput(config, selected, { cacheWrite });
+  return planOutput(config, selected, { cacheWrite, poolFallback: poolFallback === 'hosted' });
 }
 
 try {

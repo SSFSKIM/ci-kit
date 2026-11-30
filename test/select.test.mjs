@@ -86,6 +86,7 @@ test('planOutput shapes I3: runs_on per lane, setup resolved, pool flag', () => 
       },
     ],
     pool: true,
+    pool_fallback: [],
     note: '',
     cache_write: false,
     apt_cache: '',
@@ -154,7 +155,7 @@ test('planOutput says whether the build cache is written', () => {
 });
 
 test('planOutput of an empty selection says so', () => {
-  assert.deepEqual(planOutput(config, []), { gates: [], pool: false, note: 'no gates selected', cache_write: false, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(planOutput(config, []), { gates: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: false, apt_cache: '', apt_warm: [] });
 });
 
 // The package cache (docs/adopting.md, "Package cache"): its key names the declared apt set, whatever the order or
@@ -180,6 +181,45 @@ test('planOutput warms the package cache on the default branch for a hosted gate
   assert.deepEqual(warm('[{name: a, run: x, lane: pool}, {name: b, run: x, lane: mac}, {name: c, run: x, lane: hosted-macos}]'), [],
     'self-hosted lanes bake their packages, and macOS installs no apt');
   assert.deepEqual(planOutput(config, [], { cacheWrite: true }).apt_warm, [], 'no apt declared');
+});
+
+// The outage switch (docs/adopting.md, "When the pool is down"): a pool gate planned as a hosted one.
+test('poolFallback plans every pool gate as a hosted gate, its timeout doubled, and leaves the pool flag off', () => {
+  const c = parseConfig(`
+version: 1
+setup: {node: "24", apt: [zsh]}
+gates:
+  - {name: big, run: x, lane: pool, cpus: 8, timeout: 45}
+  - {name: long, run: x, lane: pool, timeout: 200}
+  - {name: bare, run: x, lane: pool, setup: false}
+  - {name: unit, run: y}
+  - {name: mac, run: z, lane: mac}
+`, { isPrivate: true });
+  const off = planOutput(c, c.gates);
+  const on = planOutput(c, c.gates, { poolFallback: true });
+  assert.deepEqual(on.gates.map((g) => [g.name, g.runs_on, g.timeout]), [
+    ['big', ['ubuntu-latest'], 90],
+    ['long', ['ubuntu-latest'], 360],
+    ['bare', ['ubuntu-latest'], 60],
+    ['unit', ['ubuntu-latest'], 30],
+    ['mac', ['self-hosted', 'macOS', 'ARM64', 'ci-kit-mac'], 30],
+  ]);
+  // Every other field is the gate's own, as a hosted gate's would be.
+  for (const [i, g] of on.gates.entries()) {
+    assert.deepEqual({ ...g, runs_on: null, timeout: null }, { ...off.gates[i], runs_on: null, timeout: null });
+  }
+  assert.equal(on.pool, false);
+  assert.deepEqual(on.pool_fallback, ['big', 'long', 'bare']);
+  assert.equal(off.pool, true);
+  assert.deepEqual(off.pool_fallback, []);
+  // Only the selected gates are named; the flag stays on for none.
+  assert.deepEqual(planOutput(c, [c.gates[3]], { poolFallback: true }).pool_fallback, []);
+});
+
+test('poolFallback counts a moved pool gate as a hosted reader of the package cache', () => {
+  const c = parseConfig('version: 1\nsetup: {apt: [zsh]}\ngates: [{name: a, run: x, lane: pool}]', { isPrivate: true });
+  assert.deepEqual(planOutput(c, [], { cacheWrite: true }).apt_warm, []);
+  assert.deepEqual(planOutput(c, [], { cacheWrite: true, poolFallback: true }).apt_warm, ['zsh']);
 });
 
 test('bases: on a PR, a gate runs only into a listed base branch, by exact name', () => {
