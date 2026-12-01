@@ -470,31 +470,38 @@ lavapipe compiles each shader to native code for the CPU it runs on, and keeps w
   directory. The key command runs as `run` does, in the gate's `env` and with `CI_KIT_BASE`, `CI_KIT_HEAD` and
   `CI_KIT_GATES`; `install` runs before it and does not see `CI_KIT_CACHE_DIR`.
 - **The restore.** The newest entry of the key, the run's own ref's before the default branch's. A restore that
-  fails part way leaves the directory empty rather than half filled. An entry one runner saved restores on any other
-  of the same OS and architecture: the directory is in the runner's temp, named to the cache by its path from the
-  checkout, which is the same on every machine where the runner's own paths are not (a `pool` runner's work directory
-  is named after its allocation).
+  fails leaves the directory empty rather than half filled, and one that runs out of its bound leaves the gate
+  without its cache for that run. The directory is `.git/ci-kit-cache` in the checkout, which git and the tools that
+  walk a repository leave alone: the cache names an entry's directory by its path, which has to be the same on every
+  runner and inside the checkout, where the runner's own paths are not the same (a `pool` runner's work directory is
+  named after its allocation). So an entry one runner saved restores on any other of the same OS and architecture
+  that compresses as it does (with zstd, which GitHub's runners have, else gzip). A self-hosted runner keeps the
+  directory with the checkout until the gate's next job there empties it.
 - **The save.** After the run, passed or failed, though not in a cancelled job (a newer push to the pull request).
   Only when the run changed the directory's files, their paths or sizes: a run that only reads the cache saves
   nothing, while one that adds to it adds files or grows them. Each save is a new entry
   (`<prefix>-<run id>-<attempt>`); the older ones, no longer read, are dropped after 7 days. A directory over 1 GiB
   is not saved, with a notice: a repository's caches share 10 GB, the package cache's among them. A line in the job's
   summary says what was restored and what came of the save. Every step of the cache continues on error, and the key
-  (5 minutes), the restore (10) and the save (5) have bounds of their own: a cache that fails costs the gate its
-  speed, never its result.
+  (2 minutes), the restore (what is left of the `timeout`, 10 minutes at most) and the save (4) have bounds of their
+  own: a cache that fails costs the gate its speed, never its result.
 - **The timeout.** A run that runs out of time must still save what it compiled, or the next run starts as cold and
   runs out the same way. GitHub cancels a job that reaches its own bound, and a cancelled job saves nothing; a step
   that reaches its own bound fails, and the job goes on. So a cache gate's `timeout` still bounds its work counted
   from the job's first step, as every gate's does, but through the run step's bound: what is left of the timeout when
   the run starts, the key and the restore spent, in whole minutes, a minute at least. The job's bound is 10 minutes
   longer, for the save, and within GitHub's 360 minutes a cache gate's `timeout` is held to 350. A step's timeout ends
-  the step's shell and not what the run started, which could still be writing the directory, so a cache gate's run is
-  a process group of its own, and the check before the save stops what is left of it. A run cut short fails the gate
-  and uploads its `artifacts`, and the next run restores what it saved.
+  the step's shell and not what the run started, which could still be writing the directory as the save reads it. So a
+  cache gate's run is a process group of its own and each process it starts carries a mark in its environment
+  (`CI_KIT_RUN_MARK`), and before the save the job stops the group and every marked process, one that made a group of
+  its own included (as GNU `timeout` does); a process that clears its environment, or an Apple binary on macOS that
+  leaves the group, is not found. A run cut short fails the gate and uploads its `artifacts`, and the next run
+  restores what it saved.
 - **Ref scoping and the seeds.** GitHub scopes an entry to the ref that wrote it: a run reads its own ref's entries
   and the default branch's (a pull request's run its base branch's too), never a sibling's. Unlike the build cache,
   every run saves what it changed, into its own ref: a small directory is cheap to save, and a pull request's later
-  runs, a re-run of a run that ran out of time among them, start from what its earlier ones compiled. A `ci-gate`
+  runs, a re-run of a run that ran out of time among them, start from what its earlier ones compiled. A pull request
+  from a fork may get a token that only reads the cache, and then saves nothing. A `ci-gate`
   call pushes a ref of its own, so what it saves serves only a re-run of that run. What every ref reads is the
   default branch's, so a cache gate joins the build cache's seeds: with the default branch in the caller's `push` and
   a schedule ([Build cache](#build-cache) has the lines), a schedule plans every `cache` gate and a push to the

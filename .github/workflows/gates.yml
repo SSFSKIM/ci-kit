@@ -374,33 +374,36 @@ jobs:
             bash -eo pipefail -c "$CI_KIT_INSTALL"
           }
 
-      # cache: (docs/adopting.md, "Directory cache"). A directory of the kit's own in the runner's temp, emptied first (a
-      # self-hosted runner keeps its temp between jobs), is the rest of the job's CI_KIT_CACHE_DIR whatever the key does.
-      # The key command runs as the run does, and its output, hashed, names the entry with the gate, the OS and the
-      # architecture; one that fails, prints nothing or outlasts the step leaves the directory neither restored nor
-      # saved, and the gate runs on. Every step of the cache continues on error, and those that wait on a command or on
-      # the cache service are bounded: a cache that fails costs the gate its speed, never its result.
+      # cache: (docs/adopting.md, "Directory cache"). A directory of the kit's own, emptied first (a self-hosted runner
+      # keeps its checkout between jobs), is the rest of the job's CI_KIT_CACHE_DIR whatever the key does. It is
+      # .git/ci-kit-cache in the checkout, which git and the tools that walk a repository leave alone: the cache's path
+      # is part of an entry's version, so it must be the same on every runner, and actions/cache refuses one that climbs
+      # out of the checkout with .., while the runner's own paths differ (a pool runner's work directory is named after
+      # its allocation). The key command runs as the run does, and its output, hashed, names the entry with the gate,
+      # the OS and the architecture; one that fails, prints nothing or outlasts the step leaves the directory neither
+      # restored nor saved, and the gate runs on. Every step of the cache continues on error, and those that wait on a
+      # command or on the cache service are bounded: a cache that fails costs the gate its speed, never its result.
       - name: Key the gate's cache
         id: cache_key
         if: matrix.gate.cache
         continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 2
         env:
           CI_KIT_CACHE_KEY: ${{ matrix.gate.cache.key }}
           CI_KIT_GATE: ${{ matrix.gate.name }}
           CI_KIT_BASE: ${{ needs.plan.outputs.base }}
           CI_KIT_HEAD: ${{ github.sha }}
           CI_KIT_GATES: ${{ join(fromJSON(needs.plan.outputs.gates).*.name, ',') }}
+          CI_KIT_CLOCK: ${{ steps.cache_clock.outputs.start }}
+          CI_KIT_TIMEOUT: ${{ matrix.gate.timeout }}
         run: |
-          dir=$RUNNER_TEMP/ci-kit-cache
+          dir=$GITHUB_WORKSPACE/.git/ci-kit-cache
+          [[ -d $GITHUB_WORKSPACE/.git ]] || dir=$RUNNER_TEMP/ci-kit-cache
           rm -rf "$dir"
           mkdir -p "$dir"
           echo "CI_KIT_CACHE_DIR=$dir" >> "$GITHUB_ENV"
-          # The restore and the save name the directory from the checkout, as ../../_temp/ci-kit-cache: their path is
-          # part of an entry's version, and the runner's own path is not the same on every machine (a pool runner's work
-          # directory is named after its allocation).
-          if [[ $(cd "$GITHUB_WORKSPACE/../../_temp" 2>/dev/null && pwd -P) != "$(cd "$RUNNER_TEMP" && pwd -P)" ]]; then
-            echo "::notice::ci-kit: the runner's temp is not ../../_temp from the checkout; $CI_KIT_GATE runs without its cache"
+          if [[ ! -d $GITHUB_WORKSPACE/.git ]]; then
+            echo "::notice::ci-kit: the checkout has no .git to keep the cache in; $CI_KIT_GATE runs without its cache"
             exit 0
           fi
           status=0
@@ -417,6 +420,10 @@ jobs:
           prefix=ci-kit-dir-v1-$CI_KIT_GATE-$RUNNER_OS-$RUNNER_ARCH-$(printf '%s' "$key" | "${sum[@]}" | cut -c1-16)
           # Quoted onto one line: a line of the output read as a workflow command would be acted on.
           printf 'ci-kit: the cache entry %s, keyed by: %q\n' "$prefix" "$key"
+          # The restore's bound: what is left of the gate's timeout, 10 minutes at most and a minute at least, so that a
+          # slow cache service takes its time from the run and not from the save's.
+          left=$(( (CI_KIT_CLOCK + CI_KIT_TIMEOUT * 60 - $(date +%s)) / 60 ))
+          echo "restore_minutes=$(( left > 10 ? 10 : left > 1 ? left : 1 ))" >> "$GITHUB_OUTPUT"
           echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
 
       # The newest entry of this key, the ref's own before the default branch's. The exact key is the one this run saves
@@ -425,33 +432,40 @@ jobs:
         id: cache_restore
         if: steps.cache_key.outputs.prefix != ''
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: ${{ fromJSON(steps.cache_key.outputs.restore_minutes || '10') }}
         uses: actions/cache/restore@v6
         with:
-          path: ../../_temp/ci-kit-cache
+          path: .git/ci-kit-cache
           key: ${{ steps.cache_key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ steps.cache_key.outputs.prefix }}-
 
       # Right before the run, after whatever the cache's steps took: the run's bound, what is left of the gate's timeout
-      # since the clock started, a minute at least, and a file the run records its process group in, for the check. A
-      # restore that brought no entry, or failed part way, leaves the directory empty. Then what it holds, so that the
-      # save after the run is made only when the run changed it: each file's size and path, sorted, hashed. Sizes and
-      # not times: a cache that only reads its entries rewrites none of them, while one that adds to them adds files or
-      # grows them. GNU find on Linux, BSD find and stat on macOS.
+      # since the clock started, a minute at least, and the file the run records itself in, for the check. A restore
+      # cut short may have left its tar extracting into the directory, so it leaves the gate without its cache for this
+      # run (nothing is saved); one that failed brings no entry and may have extracted part of one, so the directory is
+      # emptied. Then what it holds, so that the save after the run is made only when the run changed it: each file's
+      # size and path, sorted, hashed. Sizes and not times: a cache that only reads its entries rewrites none of them,
+      # while one that adds to them adds files or grows them. GNU find on Linux, BSD find and stat on macOS.
       - name: Note the gate's cache and bound its run
         id: cache_ready
         if: matrix.gate.cache
         continue-on-error: true
         env:
+          CI_KIT_GATE: ${{ matrix.gate.name }}
           CI_KIT_CLOCK: ${{ steps.cache_clock.outputs.start }}
           CI_KIT_TIMEOUT: ${{ matrix.gate.timeout }}
           CI_KIT_PREFIX: ${{ steps.cache_key.outputs.prefix }}
+          CI_KIT_RESTORE: ${{ steps.cache_restore.outcome }}
           CI_KIT_RESTORED: ${{ steps.cache_restore.outputs.cache-matched-key }}
         run: |
           left=$(( (CI_KIT_CLOCK + CI_KIT_TIMEOUT * 60 - $(date +%s)) / 60 ))
           echo "minutes=$(( left > 1 ? left : 1 ))" >> "$GITHUB_OUTPUT"
-          echo "CI_KIT_RUN_GROUP=$RUNNER_TEMP/ci-kit-run.pgid" >> "$GITHUB_ENV"
+          echo "CI_KIT_RUN_RECORD=$RUNNER_TEMP/ci-kit-run" >> "$GITHUB_ENV"
           [[ -n $CI_KIT_PREFIX ]] || exit 0
+          if [[ $CI_KIT_RESTORE != success ]]; then
+            echo "::notice::ci-kit: the restore of the cache of $CI_KIT_GATE did not finish; the gate runs without its cache"
+            exit 0
+          fi
           if [[ -z $CI_KIT_RESTORED ]]; then
             rm -rf "$CI_KIT_CACHE_DIR"
             mkdir -p "$CI_KIT_CACHE_DIR"
@@ -471,9 +485,10 @@ jobs:
 
       - name: Run ${{ matrix.gate.name }}
         # A cache gate's run stops at what is left of its timeout (Note the gate's cache and bound its run): a step cut
-        # short fails, and the job, not cancelled, goes on to the save. Its timeout ends this bash and not what the run
-        # started, so the run is a process group of its own, recorded, which the check stops. Every other gate's run is
-        # as it was: no bound of its own (0), only its job's.
+        # short fails, and the job, not cancelled, goes on to the save. The timeout ends this bash and not what the run
+        # started, which could go on writing the cache, so the run is a process group of its own and each process it
+        # starts carries a mark in its environment, both recorded for the check to stop. Every other gate's run is as it
+        # was: no bound of its own (0), only its job's.
         timeout-minutes: ${{ steps.cache_ready.outputs.minutes && fromJSON(steps.cache_ready.outputs.minutes) || 0 }}
         env:
           CI_KIT_BASE: ${{ needs.plan.outputs.base }}
@@ -481,23 +496,26 @@ jobs:
           CI_KIT_GATES: ${{ join(fromJSON(needs.plan.outputs.gates).*.name, ',') }}
           CI_KIT_RUN: ${{ matrix.gate.run }}
         run: |
-          if [[ -z ${CI_KIT_RUN_GROUP-} ]]; then
+          if [[ -z ${CI_KIT_RUN_RECORD-} ]]; then
             bash -eo pipefail -c "$CI_KIT_RUN"
           else
+            export CI_KIT_RUN_MARK=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$$-$RANDOM
             set -m
             bash -eo pipefail -c "$CI_KIT_RUN" &
-            echo "$!" > "$CI_KIT_RUN_GROUP"
+            echo "$! $CI_KIT_RUN_MARK" > "$CI_KIT_RUN_RECORD"
             wait "$!"
           fi
 
-      # After the run, passed, failed or cut short by its bound, but not in a cancelled job. First what is left of the
-      # run's process group is stopped: it could still be writing the directory, and a file that changes under the
-      # save's tar fails the save. A save only when the run changed what the directory holds, and only up to 1 GiB: a
-      # repository's caches share 10 GB, the package cache's entries among them. One line in the job's summary says what
-      # came of it.
+      # After the run, passed, failed or cut short by its bound, but not in a cancelled job. First what the run left
+      # running is stopped, which could still be writing the directory (a file that changes under the save's tar fails
+      # the save): its process group, and every process carrying its mark, one that made a group of its own included (as
+      # GNU timeout does), found by environment: /proc on Linux, ps on macOS (which shows no environment of Apple's own
+      # binaries; the group covers those). The mark is never in this step's own environment or arguments. Then a save
+      # only when the run changed what the directory holds, and only up to 1 GiB: a repository's caches share 10 GB, the
+      # package cache's entries among them. One line in the job's summary says what came of it.
       - name: Check the gate's cache for changes
         id: cache_check
-        if: ${{ !cancelled() && steps.cache_ready.outputs.fingerprint != '' }}
+        if: ${{ !cancelled() && matrix.gate.cache }}
         continue-on-error: true
         env:
           CI_KIT_GATE: ${{ matrix.gate.name }}
@@ -505,12 +523,26 @@ jobs:
           CI_KIT_RESTORED: ${{ steps.cache_restore.outputs.cache-matched-key }}
           CI_KIT_SAVE_KEY: ${{ steps.cache_key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          if [[ -s ${CI_KIT_RUN_GROUP-} ]] && pgid=$(cat "$CI_KIT_RUN_GROUP") && kill -0 -- "-$pgid" 2>/dev/null; then
-            kill -TERM -- "-$pgid" 2>/dev/null || true
-            for _ in $(seq 30); do kill -0 -- "-$pgid" 2>/dev/null || break; sleep 1; done
-            kill -KILL -- "-$pgid" 2>/dev/null || true
-            echo "ci-kit: stopped what was left of the run"
+          if [[ -s ${CI_KIT_RUN_RECORD-} ]]; then
+            read -r pgid mark < "$CI_KIT_RUN_RECORD"
+            leftover() {
+              if kill -0 -- "-$pgid" 2>/dev/null; then echo "-$pgid"; fi
+              if [[ -d /proc/self ]]; then
+                grep -lszxF -- "CI_KIT_RUN_MARK=$mark" /proc/[0-9]*/environ | cut -d/ -f3 || true
+              else
+                ps exww -o pid=,command= | awk -v m="$mark" '{ for (i = 2; i <= NF; i++) if ($i == "CI_KIT_RUN_MARK=" m) { print $1; next } }'
+              fi
+            }
+            read -r -a left <<<"$(leftover | tr '\n' ' ')"
+            if (( ${#left[@]} )); then
+              kill -TERM -- "${left[@]}" 2>/dev/null || true
+              for _ in $(seq 30); do [[ -n $(leftover) ]] || break; sleep 1; done
+              read -r -a left <<<"$(leftover | tr '\n' ' ')"
+              (( ! ${#left[@]} )) || kill -KILL -- "${left[@]}" 2>/dev/null || true
+              echo "ci-kit: stopped what was left of the run"
+            fi
           fi
+          [[ -n $CI_KIT_HELD ]] || exit 0
           listing() (
             cd "$CI_KIT_CACHE_DIR" || exit
             if find . -maxdepth 0 -printf '' 2>/dev/null; then find . -type f -printf '%s %p\n'; else find . -type f -exec stat -f '%z %N' {} +; fi | LC_ALL=C sort
@@ -531,15 +563,16 @@ jobs:
           if [[ -n $CI_KIT_RESTORED ]]; then restored="restored $CI_KIT_RESTORED"; else restored="nothing to restore"; fi
           echo "ci-kit cache of $CI_KIT_GATE: $restored; $result" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # Bounded well inside the 10 minutes the job has past the run's, so that a slow save leaves the artifacts time, and
-      # never cancels the job. A failed save leaves the next run what is there already.
+      # Bounded well inside the 10 minutes the job has past the gate's work, with the key's and the restore's overrun
+      # and the check's stop, so that a slow save leaves the artifacts time and never cancels the job. A failed save
+      # leaves the next run what is there already.
       - name: Save the gate's cache
         if: ${{ !cancelled() && steps.cache_check.outputs.save == 'true' }}
         continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 4
         uses: actions/cache/save@v6
         with:
-          path: ../../_temp/ci-kit-cache
+          path: .git/ci-kit-cache
           key: ${{ steps.cache_key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload artifacts
