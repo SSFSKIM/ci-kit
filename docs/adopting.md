@@ -482,8 +482,9 @@ lavapipe compiles each shader to native code for the CPU it runs on, and keeps w
 - **The save.** After the run, passed or failed, though not in a cancelled job (a newer push to the pull request).
   Only when the run changed the directory's files, their paths or sizes: a run that only reads the cache saves
   nothing, while one that adds to it adds files or grows them. Each save is a new entry
-  (`<prefix>-<run id>-<attempt>`); the older ones, no longer read, are dropped after 7 days. A directory over 1 GiB
-  is not saved, with a notice: a repository's caches share 10 GB, the package cache's among them. A line in the job's
+  (`<prefix>-<run id>-<attempt>`, and `-<k>` after it for a seed's copy k); the older ones, no longer read, are
+  dropped after 7 days. A directory over 1 GiB is not saved, with a notice: a repository's caches share 10 GB, the
+  package cache's among them. A line in the job's
   summary says what was restored and what came of the save. Every step of the cache continues on error, and the key
   (2 minutes), the restore (what is left of the `timeout`, 10 minutes at most) and the save (4) have bounds of their
   own: a cache that fails costs the gate its speed, never its result.
@@ -517,8 +518,11 @@ lavapipe compiles each shader to native code for the CPU it runs on, and keeps w
   seeded: the copy stops there and passes, with one line in its summary. When it brings none, or the key command
   fails, the copy runs the gate and saves, as the gate's own job does. A copy's green says only that its class is
   seeded.
-  - **The odds.** With two classes drawn 50/50, a seed misses a given class with probability 0.5^N, so it fills both
-    with probability 1 − 2 × 0.5^N: 3 in 4 at N = 3, 7 in 8 at N = 4.
+  - **The odds.** A class a job draws with probability p is missed by a seed with probability (1 − p)^N. With two
+    classes drawn 50/50, that is 0.5^N, so a seed fills both with probability 1 − 2 × 0.5^N: 3 in 4 at N = 3, 7 in 8
+    at N = 4. A rarer class takes more: one drawn 1 time in 6 is missed by a seed of 4 about half the time. The mix
+    moves: on 2026-12-01 six hosted Linux jobs drew AMD EPYC 9V45 four times, 9V74 once and Intel Xeon 6973P-C once,
+    where the example's measurement had drawn an EPYC 7763. A seed's copies log their key, so its runs show the mix.
   - **The cost.** N − 1 more jobs in each seed. On a seeded class, a copy costs its setup, its install and the
     entry's download; on a class without one, a cold run. Two copies on the same class fill it side by side, and the
     runs after them read the newer entry.

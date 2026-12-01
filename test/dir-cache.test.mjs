@@ -57,7 +57,7 @@ function sandbox(t) {
   mkdirSync(temp, { recursive: true });
   mkdirSync(join(workspace, '.git'), { recursive: true });
   const files = { GITHUB_OUTPUT: join(root, 'output'), GITHUB_ENV: join(root, 'env'), GITHUB_STEP_SUMMARY: join(root, 'summary') };
-  const env = { PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_WORKSPACE: workspace, RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64', ...files };
+  const env = { PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_WORKSPACE: workspace, RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64', GITHUB_RUN_ID: '9', GITHUB_RUN_ATTEMPT: '2', ...files };
   const read = (path) => existsSync(path) ? readFileSync(path, 'utf8') : '';
   const args = (script) => ['--noprofile', '--norc', '-eo', 'pipefail', '-c', script];
   return {
@@ -105,7 +105,7 @@ test('a seed copy is a job of its own name, told and keyed as its gate, its arti
   assert.match(workflow.jobs.plan.steps.find((s) => s.id === 'plan').run, /^ +echo "selected=\$\(jq -r '\.selected \| join\(","\)' "\$RUNNER_TEMP\/plan\.json"\)"$/m);
   // An artifact name is unique in its run and holds no `/`.
   const artifact = (gate) => evaluate(step(UPLOAD).with.name, { matrix: { gate } });
-  assert.deepEqual([artifact(ownJob), artifact(seedCopy), artifact(plainGate)], ['gpu', 'gpu-seed-2', 'unit']);
+  assert.deepEqual([artifact(ownJob), artifact(seedCopy), artifact(plainGate)], ['gpu', 'gpu (seed 2)', 'unit']);
 });
 
 test('the job outlasts a cache gate\'s timeout, and only a cache gate\'s run has a bound of its own', () => {
@@ -154,7 +154,7 @@ test('restore and save name the directory by one path on every runner, and this 
   assert.equal(restore.with.path, '.git/ci-kit-cache');
   assert.equal(save.with.path, restore.with.path);
   assert.match(step(KEY).run, /^dir=\$GITHUB_WORKSPACE\/\.git\/ci-kit-cache$/m);
-  const key = '${{ steps.cache_key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}';
+  const key = '${{ steps.cache_key.outputs.key }}';
   assert.equal(restore.with.key, key);
   assert.equal(save.with.key, key);
   assert.equal(step(CHECK).env.CI_KIT_SAVE_KEY, key);
@@ -168,11 +168,25 @@ test('the key step empties and exports the directory and keys the entry by the c
   const r = s.run(step(KEY).run, {
     CI_KIT_CACHE_KEY: 'echo "model name : AMD EPYC 7763"; echo noise >&2', CI_KIT_GATE: 'gpu', CI_KIT_CLOCK: String(now() - 290), CI_KIT_TIMEOUT: '30',
   });
-  assert.deepEqual(s.outputs(), { restore_minutes: '10', prefix: `ci-kit-dir-v1-gpu-Linux-X64-${sha16('model name : AMD EPYC 7763')}` });
+  const prefix = `ci-kit-dir-v1-gpu-Linux-X64-${sha16('model name : AMD EPYC 7763')}`;
+  assert.deepEqual(s.outputs(), { restore_minutes: '10', prefix, key: `${prefix}-9-2` });
   assert.equal(s.exported(), `CI_KIT_CACHE_DIR=${s.dir}\n`);
   assert.ok(existsSync(s.dir));
   assert.ok(!existsSync(join(s.dir, 'stale')));
   assert.match(r.stdout, /^ci-kit: the cache entry ci-kit-dir-v1-gpu-Linux-X64-[0-9a-f]{16}, keyed by: /m);
+});
+
+test('a seed copy saves under a key of its own, which its gate\'s prefix still restores', (t) => {
+  const s = sandbox(t);
+  const keyed = (seed) => {
+    s.run(step(KEY).run, { CI_KIT_CACHE_KEY: 'echo cpu', CI_KIT_GATE: 'gpu', CI_KIT_SEED: seed, CI_KIT_CLOCK: String(now()), CI_KIT_TIMEOUT: '30' });
+    return s.outputs();
+  };
+  const own = keyed('');
+  const copy = keyed('3');
+  assert.equal(copy.prefix, own.prefix);
+  assert.deepEqual([own.key, copy.key], [`${own.prefix}-9-2`, `${own.prefix}-9-2-3`]);
+  assert.equal(step(KEY).env.CI_KIT_SEED, '${{ matrix.gate.seed }}');
 });
 
 test('the key\'s output is logged on one line, where no line of it reads as a workflow command', (t) => {

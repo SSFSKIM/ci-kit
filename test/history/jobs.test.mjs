@@ -109,6 +109,9 @@ test('a seed run\'s copies are one attempt of their gate, apart from the gate\'s
   const attempts = gateAttempts(lines);
   assert.deepEqual(attempts.map((a) => [a.gate, a.result, a.jobs]), [['gpu', 'succeeded', [1]], ['gpu', 'failed', [2, 3]]]);
   assert.equal(comparable(attempts[0], attempts[1]), false);
+  // A copy that found its key seeded ran nothing, so no copy stands for the gate's result on its tree: the copies are
+  // narrowed, which the landings never judge, and the gate's own job is full.
+  assert.deepEqual(attempts.map((a) => a.scope), ['full', 'narrowed']);
 });
 
 test('a lane is read from the runner and the labels, and never guessed', () => {

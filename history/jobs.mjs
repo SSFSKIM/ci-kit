@@ -35,8 +35,8 @@ const SHARD = /^(.+) ([1-9]\d*)\/([1-9]\d*)$/;
 const BUNDLED_COPY = /^e2e: mini copy \((.+)\)$/;
 const VARIANT = / \((mini copy|mini overflow|EC2 overflow)\)$/;
 const VARIANTS = { 'mini copy': 'mini-copy', 'mini overflow': 'mini-overflow', 'EC2 overflow': 'ec2-overflow' };
-// A seed run's copy of a cache gate (gates.yml, plan/select.mjs): it skips the run when its key is seeded already, so it
-// is an attempt apart from the gate's own job, its copies together one attempt.
+// A seed run's copy of a cache gate (gates.yml, plan/select.mjs): its gate's, with a variant of its own, so that the copies
+// are one attempt apart from the gate's own job.
 const SEED_COPY = / \(seed [1-9]\d*\/[1-9]\d*\)$/;
 
 // A job's name → { gate, shard: [k, n] | null, kind: 'gate' | 'control', variant }. The repository's job prefix (a
@@ -97,14 +97,15 @@ export const scopeKey = (scope, variant, semantic) => hash({ scope, variant, sem
 
 // What a gate attempt exercised. `unknown` on an event whose inputs the record does not hold and which can change
 // what runs or where (MAWS's dispatch: runner, lane, live); `narrowed` on an event the repository lists as vacuous for
-// the gate; `selected` under a `Selection: affected` trailer, whether or not selection fell back to the whole suite;
+// the gate, and for a cache gate's seed copies, one of which skips the run when its key is seeded already, so that no
+// copy stands for the gate's result on its tree (the gate's own job does); `selected` under a `Selection: affected` trailer, whether or not selection fell back to the whole suite;
 // else `full`. The scope key adds the repository's semantic trailers (what decides what ran or where, never what
 // merely varies between two executions of the same work) and the job's variant.
 export function scopeOf(run, gate, variant, entry) {
   const trailers = trailersOf(run.head_commit?.message);
   let scope = 'full';
   if (entry.opaque_events.includes(run.event)) scope = 'unknown';
-  else if ((entry.vacuous[gate] ?? []).includes(run.event)) scope = 'narrowed';
+  else if ((entry.vacuous[gate] ?? []).includes(run.event) || variant === 'seed') scope = 'narrowed';
   else if ((trailers.Selection ?? []).includes('affected')) scope = 'selected';
   const semantic = Object.fromEntries(entry.semantic_trailers.filter((t) => t in trailers).sort().map((t) => [t, trailers[t]]));
   return { scope, scope_key: scopeKey(scope, variant, semantic) };

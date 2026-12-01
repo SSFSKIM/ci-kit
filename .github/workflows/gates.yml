@@ -394,6 +394,7 @@ jobs:
         env:
           CI_KIT_CACHE_KEY: ${{ matrix.gate.cache.key }}
           CI_KIT_GATE: ${{ matrix.gate.name }}
+          CI_KIT_SEED: ${{ matrix.gate.seed }}
           CI_KIT_BASE: ${{ needs.plan.outputs.base }}
           CI_KIT_HEAD: ${{ github.sha }}
           CI_KIT_GATES: ${{ needs.plan.outputs.selected }}
@@ -425,11 +426,16 @@ jobs:
           printf 'ci-kit: the cache entry %s, keyed by: %q\n' "$prefix" "$key"
           # The restore's bound: what is left of the gate's timeout, 10 minutes at most and a minute at least, so that a
           # slow cache service takes its time from the run and not from the save's.
+          # And the entry this job saves: an entry's key is taken once, so a seed's copies, which may draw the class the
+          # gate's own job draws, each save under one of their own.
           left=$(( (CI_KIT_CLOCK + CI_KIT_TIMEOUT * 60 - $(date +%s)) / 60 ))
-          echo "restore_minutes=$(( left > 10 ? 10 : left > 1 ? left : 1 ))" >> "$GITHUB_OUTPUT"
-          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          {
+            echo "restore_minutes=$(( left > 10 ? 10 : left > 1 ? left : 1 ))"
+            echo "prefix=$prefix"
+            echo "key=$prefix-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT${CI_KIT_SEED:+-$CI_KIT_SEED}"
+          } >> "$GITHUB_OUTPUT"
 
-      # The newest entry of this key, the ref's own before the default branch's. The exact key is the one this run saves
+      # The newest entry of this key, the ref's own before the default branch's. The exact key is the one this job saves
       # under, which no entry has yet.
       - name: Restore the gate's cache
         id: cache_restore
@@ -439,7 +445,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: .git/ci-kit-cache
-          key: ${{ steps.cache_key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.cache_key.outputs.key }}
           restore-keys: ${{ steps.cache_key.outputs.prefix }}-
 
       # Right before the run, after whatever the cache's steps took: the run's bound, what is left of the gate's timeout
@@ -537,7 +543,7 @@ jobs:
           CI_KIT_GATE: ${{ matrix.gate.name }}
           CI_KIT_HELD: ${{ steps.cache_ready.outputs.fingerprint }}
           CI_KIT_RESTORED: ${{ steps.cache_restore.outputs.cache-matched-key }}
-          CI_KIT_SAVE_KEY: ${{ steps.cache_key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+          CI_KIT_SAVE_KEY: ${{ steps.cache_key.outputs.key }}
         run: |
           if [[ -s ${CI_KIT_RUN_RECORD-} ]]; then
             read -r pgid mark < "$CI_KIT_RUN_RECORD"
@@ -589,14 +595,15 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: .git/ci-kit-cache
-          key: ${{ steps.cache_key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.cache_key.outputs.key }}
 
-      # A seed copy's under a name of its own: an artifact's name is unique in its run, and may not hold the job's `/`.
+      # A seed copy's under a name of its own, which no gate's name can be: an artifact's name is unique in its run, and
+      # may not hold the job's `/`.
       - name: Upload artifacts
         if: failure() && join(matrix.gate.artifacts, '') != ''
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.gate.seed && format('{0}-seed-{1}', matrix.gate.name, matrix.gate.seed) || matrix.gate.name }}
+          name: ${{ matrix.gate.seed && format('{0} (seed {1})', matrix.gate.name, matrix.gate.seed) || matrix.gate.name }}
           path: ${{ join(matrix.gate.artifacts, fromJSON('"\n"')) }}
           if-no-files-found: ignore
 
