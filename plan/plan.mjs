@@ -80,7 +80,8 @@ function plan(env) {
     throw new ConfigError(['CI_KIT_BASE_REF is required for event pr when a gate has bases']);
   }
   const selected = selectGates(config, { event, explicit, explicitSource, changedFiles: changed, base: env.CI_KIT_BASE_REF });
-  return planOutput(config, selected, { cacheWrite, poolFallback: poolFallback === 'hosted' });
+  const seeding = event === 'schedule' || event === 'push';
+  return planOutput(config, selected, { cacheWrite, poolFallback: poolFallback === 'hosted', seeding });
 }
 
 try {

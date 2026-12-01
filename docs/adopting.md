@@ -97,7 +97,8 @@ gates:                      # non-empty, unless setup declares packages or a scr
     setup: true             # optional; false skips the shared setup
     env: {FOO: bar}         # optional; string values (quote numbers); CI_KIT_* names are the kit's
     build_cache: gha        # optional; hosted only; the GitHub Actions cache for this gate's docker builds
-    cache: {key: uname -m}  # optional; a directory kept across runs ($CI_KIT_CACHE_DIR), keyed by the command's output
+    cache: {key: uname -m}  # optional; a directory kept across runs ($CI_KIT_CACHE_DIR), keyed by the command's output;
+                            #   seeds: 1-8, default 1, the jobs a seed run gives it (see Directory cache)
 ```
 
 ### The CI environment declaration
@@ -294,6 +295,7 @@ Hosted jobs in a private repository are billed minutes.
 3. **The caches' seeds.** For a caller that adds them (see [Build cache](#build-cache)), a `schedule` plans every
    gate with `build_cache` or `cache`, whatever its `paths` and `on`, and a push to the default branch the ones whose
    `paths` it changed (all of them when the branch has no earlier tip to diff against). Neither plans any other gate.
+   A `cache` gate with `seeds: N` has N jobs in a seed (see [Directory cache](#directory-cache)).
 4. **An empty selection is a success.** `ci / verdict` is green with "no gates selected".
 
 ### Gate jobs
@@ -507,6 +509,25 @@ lavapipe compiles each shader to native code for the CPU it runs on, and keeps w
   a schedule ([Build cache](#build-cache) has the lines), a schedule plans every `cache` gate and a push to the
   default branch the ones whose `paths` it changed. A seed fills the entry of its own runner's key (its CPU class, in
   the example); the others fill as runs land on them.
+- **`seeds: N`** (`cache: {key: ..., seeds: 4}`, 1 to 8, default 1) gives the gate N jobs in each seed, so that one
+  seed can fill the entries of several runner classes. GitHub's hosted Linux runners come in CPU classes a job cannot
+  choose, and a pull request that lands on a class the default branch has no entry for runs cold (in the example, a
+  26-minute first draw). The first job is the gate's own and runs as a seed always has. The others are named
+  `<gate> (seed k/N)` and run the same steps up to the restore. When the restore brings an entry, that class is
+  seeded: the copy stops there and passes, with one line in its summary. When it brings none, or the key command
+  fails, the copy runs the gate and saves, as the gate's own job does. A copy's green says only that its class is
+  seeded.
+  - **The odds.** With two classes drawn 50/50, a seed misses a given class with probability 0.5^N, so it fills both
+    with probability 1 − 2 × 0.5^N: 3 in 4 at N = 3, 7 in 8 at N = 4.
+  - **The cost.** N − 1 more jobs in each seed. On a seeded class, a copy costs its setup, its install and the
+    entry's download; on a class without one, a cold run. Two copies on the same class fill it side by side, and the
+    runs after them read the newer entry.
+  - **The keep-alive.** GitHub drops an entry not read for 7 days, and a restore is a read: each class a seed lands
+    on keeps its entry for 7 days more, with no new entry written.
+  - **The refresh.** Only the gate's own job brings an entry up to date (after a Mesa update, or a change that
+    compiles new shaders): a copy that finds an entry runs nothing. A class's entry is refreshed when the gate's own
+    job lands on it, and otherwise kept as it was. Were every job of a seed to stop at an entry, the first fill of
+    each class would be kept alive unchanged for good.
 
 #### Package cache
 

@@ -62,11 +62,18 @@ test('a hosted gate may opt into the build cache', () => {
 test('a gate on any lane may keep a directory cache, keyed by a command', () => {
   for (const lane of ['hosted', 'hosted-macos', 'pool', 'mac']) {
     const c = parseConfig(`version: 1\ngates:\n  - {name: gpu, run: x, lane: ${lane}, cache: {key: "grep -m1 'model name' /proc/cpuinfo"}}\n`, priv);
-    assert.deepEqual(c.gates[0].cache, { key: "grep -m1 'model name' /proc/cpuinfo" }, lane);
+    assert.deepEqual(c.gates[0].cache, { key: "grep -m1 'model name' /proc/cpuinfo", seeds: 1 }, lane);
   }
   // Beside a build cache, and with setup: false.
   const both = parseConfig('version: 1\ngates:\n  - {name: img, run: x, setup: false, build_cache: gha, cache: {key: uname -m}}\n', pub);
-  assert.deepEqual([both.gates[0].build_cache, both.gates[0].cache], ['gha', { key: 'uname -m' }]);
+  assert.deepEqual([both.gates[0].build_cache, both.gates[0].cache], ['gha', { key: 'uname -m', seeds: 1 }]);
+});
+
+test('a cache gate may ask a seed run for up to 8 jobs', () => {
+  const seeds = (n) => parseConfig(`version: 1\ngates:\n  - {name: gpu, run: x, cache: {key: uname -m, seeds: ${n}}}\n`, pub).gates[0].cache;
+  assert.deepEqual(seeds(1), { key: 'uname -m', seeds: 1 });
+  assert.deepEqual(seeds(4), { key: 'uname -m', seeds: 4 });
+  assert.deepEqual(seeds(8), { key: 'uname -m', seeds: 8 });
 });
 
 test('a pool gate defaults to 4 cpus', () => {
@@ -159,7 +166,9 @@ const rejected = [
   ['a blank cache key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {key: "  "}}\n', /^gate "a": cache\.key: must be a non-empty string$/],
   ['a numeric cache key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {key: 1}}\n', /^gate "a": cache\.key: must be a non-empty string$/],
   ['a list as cache key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {key: [uname, -m]}}\n', /^gate "a": cache\.key: must be a non-empty string$/],
-  ['an unknown cache key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {key: uname, path: /tmp/x}}\n', /^gate "a": cache: unknown key "path" \(allowed: key\)$/],
+  ['an unknown cache key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {key: uname, path: /tmp/x}}\n', /^gate "a": cache: unknown key "path" \(allowed: key, seeds\)$/],
+  ...['0', '9', '-1', '2.5', '"2"', 'true', 'null', '[2]'].map((n) => [`cache seeds of ${n}`, `version: 1\ngates:\n  - {name: a, run: x, cache: {key: uname, seeds: ${n}}}\n`, /^gate "a": cache\.seeds: must be a whole number of jobs from 1 to 8$/]),
+  ['seeds without a key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {seeds: 2}}\n', /^gate "a": cache\.key: required/],
   ['a cache in the shared setup', 'version: 1\nsetup: {cache: {key: uname}}\ngates:\n  - {name: a, run: x}\n', /^setup: unknown key "cache"/],
   ['an env name the kit sets', 'version: 1\ngates:\n  - {name: a, run: x, env: {CI_KIT_BASE: "y"}}\n', /^gate "a": env: "CI_KIT_BASE" is reserved: the kit sets CI_KIT_\* variables/],
 ];

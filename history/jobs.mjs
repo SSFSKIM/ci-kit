@@ -35,6 +35,9 @@ const SHARD = /^(.+) ([1-9]\d*)\/([1-9]\d*)$/;
 const BUNDLED_COPY = /^e2e: mini copy \((.+)\)$/;
 const VARIANT = / \((mini copy|mini overflow|EC2 overflow)\)$/;
 const VARIANTS = { 'mini copy': 'mini-copy', 'mini overflow': 'mini-overflow', 'EC2 overflow': 'ec2-overflow' };
+// A seed run's copy of a cache gate (gates.yml, plan/select.mjs): it skips the run when its key is seeded already, so it
+// is an attempt apart from the gate's own job, its copies together one attempt.
+const SEED_COPY = / \(seed [1-9]\d*\/[1-9]\d*\)$/;
 
 // A job's name → { gate, shard: [k, n] | null, kind: 'gate' | 'control', variant }. The repository's job prefix (a
 // reusable workflow's `ci / `) is dropped. A control job, or a name GitHub never expanded (a job that never got its
@@ -48,6 +51,8 @@ export function gateOf(name, entry) {
   for (const [gate, parts] of Object.entries(entry.parts ?? {})) {
     if (matches(parts, raw)) return { gate, shard: null, kind: 'gate', variant: null };
   }
+  const seed = SEED_COPY.exec(raw);
+  if (seed) return { gate: raw.slice(0, seed.index), shard: null, kind: 'gate', variant: 'seed' };
   const bundle = BUNDLED_COPY.exec(raw);
   if (bundle) return { gate: `e2e:${bundle[1].split(/,\s*/).sort().join('+')}`, shard: null, kind: 'gate', variant: 'mini-copy' };
   const v = VARIANT.exec(raw);

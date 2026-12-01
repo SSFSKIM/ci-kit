@@ -90,6 +90,25 @@ test('a job name folds to its gate: shards, prefixes, control jobs, summary part
   assert.deepEqual(gateOf('ci / verdict', KIT).kind, 'control');
   assert.deepEqual(gateOf('ci / package cache', KIT).kind, 'control');
   assert.deepEqual(gateOf('ci / mods-types', DOPER).gate, 'mods-types');
+  // A seed run's copy of a cache gate (gates.yml) is its gate's, an attempt apart; no shard, since the gate's own job
+  // is not among them.
+  assert.deepEqual(gateOf('ci / gpu-parity (seed 2/4)', KIT), { gate: 'gpu-parity', shard: null, kind: 'gate', variant: 'seed' });
+  assert.deepEqual(gateOf('ci / gpu-parity', KIT), { gate: 'gpu-parity', shard: null, kind: 'gate', variant: null });
+  assert.equal(gateOf('ci / matrix.gate.job', KIT).kind, 'control');
+});
+
+test('a seed run\'s copies are one attempt of their gate, apart from the gate\'s own job', () => {
+  const run = {
+    id: 46700000000, run_attempt: 1, name: 'ci', path: '.github/workflows/ci.yml', event: 'schedule', head_branch: 'main',
+    head_sha: 'a'.repeat(40), head_commit: { tree_id: 't'.repeat(40), message: 'Merge pull request #9' },
+    pull_requests: [], status: 'completed', conclusion: 'failure', created_at: '2026-12-01T00:23:00Z',
+  };
+  const facts = runFacts(run, 1, { tested: null, treeKey: null }, KIT);
+  const job = (id, name, conclusion) => ({ id, name, run_attempt: 1, status: 'completed', conclusion, created_at: '2026-12-01T00:23:10Z', started_at: '2026-12-01T00:23:20Z', completed_at: '2026-12-01T00:30:00Z', runner_name: 'GitHub Actions 1', labels: ['ubuntu-latest'], steps: [] });
+  const lines = [job(1, 'ci / gpu', 'success'), job(2, 'ci / gpu (seed 2/3)', 'success'), job(3, 'ci / gpu (seed 3/3)', 'failure')].map((j) => jobLine(facts, j, {}, KIT));
+  const attempts = gateAttempts(lines);
+  assert.deepEqual(attempts.map((a) => [a.gate, a.result, a.jobs]), [['gpu', 'succeeded', [1]], ['gpu', 'failed', [2, 3]]]);
+  assert.equal(comparable(attempts[0], attempts[1]), false);
 });
 
 test('a lane is read from the runner and the labels, and never guessed', () => {

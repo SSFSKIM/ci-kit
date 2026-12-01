@@ -28,18 +28,22 @@ const READY = "Note the gate's cache and bound its run";
 const RUN = 'Run ${{ matrix.gate.name }}';
 const CHECK = "Check the gate's cache for changes";
 const SAVE = "Save the gate's cache";
+const UPLOAD = 'Upload artifacts';
 
 // GitHub's expression operators behave here as in JavaScript for the values these expressions compare: an object is
 // truthy, null falsy, and && and || yield an operand. A step output that is not set reads as ''.
-const evaluate = (expression, context) => Function(...Object.keys(context), 'fromJSON', 'cancelled',
-  `return (${expression.replace(/^\$\{\{\s*|\s*\}\}$/g, '')});`)(...Object.values(context), JSON.parse, () => context.cancelled ?? false);
+const format = (template, ...args) => template.replace(/\{(\d+)\}/g, (_, i) => String(args[i]));
+const evaluate = (expression, context) => Function(...Object.keys(context), 'fromJSON', 'cancelled', 'format',
+  `return (${expression.replace(/^\$\{\{\s*|\s*\}\}$/g, '')});`)(...Object.values(context), JSON.parse, () => context.cancelled ?? false, format);
 
 const config = parseConfig(`version: 1
 gates:
-  - {name: gpu, run: x, timeout: 20, cache: {key: "grep -m1 'model name' /proc/cpuinfo"}}
+  - {name: gpu, run: x, timeout: 20, cache: {key: "grep -m1 'model name' /proc/cpuinfo", seeds: 3}}
   - {name: unit, run: y}
 `, { isPrivate: false });
 const [cacheGate, plainGate] = planOutput(config, config.gates).gates;
+// A seed run's: the gate's own job, then its copies.
+const [ownJob, seedCopy] = planOutput(config, config.gates, { seeding: true }).gates;
 
 const sha16 = (text) => createHash('sha256').update(text).digest('hex').slice(0, 16);
 const now = () => Math.floor(Date.now() / 1000);
@@ -87,6 +91,21 @@ test('a cache gate starts its clock first, keys and restores just before its run
   }
   assert.equal(step(RESTORE).if, "steps.cache_key.outputs.prefix != ''");
   for (const name of ['CI_KIT_BASE', 'CI_KIT_HEAD', 'CI_KIT_GATES']) assert.equal(step(KEY).env[name], step(RUN).env[name], name);
+});
+
+test('a seed copy is a job of its own name, told and keyed as its gate, its artifacts apart', () => {
+  assert.deepEqual([ownJob.job, seedCopy.job], ['gpu', 'gpu (seed 2/3)']);
+  assert.equal(evaluate(job.name, { matrix: { gate: seedCopy } }), 'gpu (seed 2/3)');
+  assert.equal(evaluate(job.name, { matrix: { gate: plainGate } }), 'unit');
+  // The entry is named by the gate, so a copy restores and fills the gate's own.
+  assert.equal(step(KEY).env.CI_KIT_GATE, '${{ matrix.gate.name }}');
+  // CI_KIT_GATES names each gate once, however many jobs it has.
+  for (const name of ['Install', KEY, RUN]) assert.equal(step(name).env.CI_KIT_GATES, '${{ needs.plan.outputs.selected }}', name);
+  assert.equal(workflow.jobs.plan.outputs.selected, '${{ steps.plan.outputs.selected }}');
+  assert.match(workflow.jobs.plan.steps.find((s) => s.id === 'plan').run, /^ +echo "selected=\$\(jq -r '\.selected \| join\(","\)' "\$RUNNER_TEMP\/plan\.json"\)"$/m);
+  // An artifact name is unique in its run and holds no `/`.
+  const artifact = (gate) => evaluate(step(UPLOAD).with.name, { matrix: { gate } });
+  assert.deepEqual([artifact(ownJob), artifact(seedCopy), artifact(plainGate)], ['gpu', 'gpu-seed-2', 'unit']);
 });
 
 test('the job outlasts a cache gate\'s timeout, and only a cache gate\'s run has a bound of its own', () => {
@@ -225,6 +244,57 @@ test('a restore that brought no entry leaves the directory empty; one that did i
   s.run(step(READY).run, { ...extra, CI_KIT_RESTORED: 'p-8-1' });
   assert.ok(existsSync(join(s.dir, 'entry')));
   assert.notEqual(s.outputs().fingerprint, empty);
+});
+
+test('a seed copy whose restore brought an entry stops: no run, no save, one line in its summary', (t) => {
+  const s = sandbox(t);
+  mkdirSync(s.dir, { recursive: true });
+  writeFileSync(join(s.dir, 'entry'), 'restored');
+  const restored = 'ci-kit-dir-v1-gpu-Linux-X64-0123456789abcdef-8-1';
+  const extra = {
+    CI_KIT_CACHE_DIR: s.dir, CI_KIT_GATE: 'gpu', CI_KIT_JOB: 'gpu (seed 2/3)', CI_KIT_SEED: '2', CI_KIT_TIMEOUT: '30', CI_KIT_CLOCK: String(now()),
+    CI_KIT_PREFIX: 'ci-kit-dir-v1-gpu-Linux-X64-0123456789abcdef', CI_KIT_RESTORE: 'success', CI_KIT_RESTORED: restored,
+  };
+  const r = s.run(step(READY).run, extra);
+  assert.deepEqual(s.outputs(), { minutes: '30', stop: 'true' }, 'no fingerprint: the check has nothing to save');
+  const line = `ci-kit cache of gpu (seed 2/3): restored ${restored}; its key is seeded, so this copy skips the run and the save\n`;
+  assert.equal(s.summary(), line);
+  assert.ok(r.stdout.endsWith(line), r.stdout);
+  assert.ok(existsSync(join(s.dir, 'entry')));
+  // The run is skipped, and the check after it neither stops nor saves anything.
+  assert.equal(evaluate(step(RUN).if, { steps: { cache_ready: { outputs: { stop: 'true' } } } }), false);
+  assert.equal(evaluate(step(RUN).if, { steps: { cache_ready: { outputs: { stop: '' } } } }), true);
+  assert.equal(evaluate(step(RUN).if, { steps: { cache_ready: { outputs: {} } } }), true, 'a gate without a cache runs');
+  s.run(step(CHECK).run, { CI_KIT_CACHE_DIR: s.dir, CI_KIT_RUN_RECORD: s.record, CI_KIT_GATE: 'gpu', CI_KIT_HELD: '', CI_KIT_RESTORED: restored, CI_KIT_SAVE_KEY: 'k' });
+  assert.deepEqual(s.outputs(), {});
+  assert.equal(s.summary(), line);
+});
+
+test('a seed copy whose restore brought nothing, did not finish or had no key runs; the gate\'s own job always runs', (t) => {
+  const ready = (over) => {
+    const s = sandbox(t);
+    mkdirSync(s.dir, { recursive: true });
+    const r = s.run(step(READY).run, {
+      CI_KIT_CACHE_DIR: s.dir, CI_KIT_GATE: 'gpu', CI_KIT_JOB: 'gpu (seed 2/3)', CI_KIT_SEED: '2', CI_KIT_TIMEOUT: '30', CI_KIT_CLOCK: String(now()),
+      CI_KIT_PREFIX: 'p', CI_KIT_RESTORE: 'success', CI_KIT_RESTORED: '', ...over,
+    });
+    return { outputs: s.outputs(), summary: s.summary(), stdout: r.stdout };
+  };
+  const miss = ready({});
+  assert.equal(miss.outputs.stop, undefined);
+  assert.match(miss.outputs.fingerprint, /^[0-9a-f]{16}$/, 'it fills the class, and saves what it ran');
+  const cut = ready({ CI_KIT_RESTORE: 'failure' });
+  assert.deepEqual(cut.outputs, { minutes: '30' });
+  assert.match(cut.stdout, /did not finish; the gate runs without its cache/);
+  assert.deepEqual(ready({ CI_KIT_PREFIX: '', CI_KIT_RESTORE: '' }).outputs, { minutes: '30' }, 'a key that failed: the gate runs without its cache');
+  const own = ready({ CI_KIT_JOB: 'gpu', CI_KIT_SEED: '', CI_KIT_RESTORED: 'p-8-1' });
+  assert.equal(own.outputs.stop, undefined);
+  assert.match(own.outputs.fingerprint, /^[0-9a-f]{16}$/, 'the gate\'s own job refreshes its class\'s entry');
+  assert.equal(own.summary, '');
+  // As the workflow hands the step its job's fields: the gate's own job's seed is null, which reads as ''.
+  assert.equal(step(READY).env.CI_KIT_SEED, '${{ matrix.gate.seed }}');
+  assert.equal(step(READY).env.CI_KIT_JOB, '${{ matrix.gate.job }}');
+  assert.deepEqual([ownJob.seed, seedCopy.seed], [null, 2]);
 });
 
 // The note before the run, a run, then the check: what each decides from what the run left.

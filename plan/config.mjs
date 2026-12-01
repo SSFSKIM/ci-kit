@@ -33,7 +33,10 @@ export const hasDeclaration = (setup) => Boolean(setup.script || setup.apt?.leng
 // actions/checkout's depth when setup does not say: the tested commit alone.
 export const DEFAULT_FETCH_DEPTH = 1;
 const GATE_KEYS = ['name', 'run', 'lane', 'image', 'cpus', 'timeout', 'paths', 'bases', 'on', 'artifacts', 'setup', 'env', 'build_cache', 'cache'];
-const CACHE_KEYS = ['key'];
+const CACHE_KEYS = ['key', 'seeds'];
+// How many jobs a seed run plans for a cache gate: each lands on whatever runner GitHub gives it, so N draws seed the
+// runner classes a key tells apart (docs/adopting.md, "Directory cache"). Bounded, since every copy costs a job.
+const MAX_SEEDS = 8;
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 // What cannot be in a branch name (git check-ref-format's main rules), so that a glob copied from paths: is refused
 // rather than matching no branch: whitespace, control characters, ~ ^ : ? * [ \, "..", "@{", "//", a leading or
@@ -204,7 +207,12 @@ function readGate(raw, index, seen, isPrivate, errors) {
       unknownKeys(raw.cache, CACHE_KEYS, `${label}cache: `, errors);
       if (raw.cache.key === undefined) err('cache.key: required, a shell command whose output names the cache entry');
       else if (typeof raw.cache.key !== 'string' || raw.cache.key.trim() === '') err('cache.key: must be a non-empty string');
-      else cache = { key: raw.cache.key };
+      else cache = { key: raw.cache.key, seeds: 1 };
+      if (raw.cache.seeds !== undefined) {
+        if (!Number.isInteger(raw.cache.seeds) || raw.cache.seeds < 1 || raw.cache.seeds > MAX_SEEDS) {
+          err(`cache.seeds: must be a whole number of jobs from 1 to ${MAX_SEEDS}`);
+        } else if (cache) cache.seeds = raw.cache.seeds;
+      }
     }
   }
 

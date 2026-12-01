@@ -77,14 +77,15 @@ test('planOutput shapes I3: runs_on per lane, setup resolved, pool flag', () => 
   assert.deepEqual(out, {
     gates: [
       {
-        name: 'unit', run: 'npm test', runs_on: ['ubuntu-latest'], timeout: 30, job_timeout: 30,
+        name: 'unit', job: 'unit', seed: null, run: 'npm test', runs_on: ['ubuntu-latest'], timeout: 30, job_timeout: 30,
         setup: { node: '24', pnpm: false, install: 'npm ci', fetch_depth: 1, apt: [], brew: [], cask: [], script: '' }, artifacts: [], env: {}, build_cache: null, cache: null,
       },
       {
-        name: 'big', run: 'npm run big', runs_on: ['self-hosted', 'ci-kit-pool', 'cpus-8'], timeout: 30, job_timeout: 30,
+        name: 'big', job: 'big', seed: null, run: 'npm run big', runs_on: ['self-hosted', 'ci-kit-pool', 'cpus-8'], timeout: 30, job_timeout: 30,
         setup: { node: '24', pnpm: false, install: 'npm ci', fetch_depth: 1, apt: [], brew: [], cask: [], script: '' }, artifacts: [], env: {}, build_cache: null, cache: null,
       },
     ],
+    selected: ['unit', 'big'],
     pool: true,
     pool_fallback: [],
     note: '',
@@ -163,10 +164,10 @@ gates:
 `, { isPrivate: false });
   const out = planOutput(c, c.gates);
   assert.deepEqual(out.gates.map((g) => [g.name, g.timeout, g.job_timeout, g.cache]), [
-    ['gpu', 30, 40, { key: 'uname -m' }],
-    ['long', 350, 360, { key: 'uname -m' }],
-    ['max', 350, 360, { key: 'uname -m' }],
-    ['bare', 15, 25, { key: 'uname -m' }],
+    ['gpu', 30, 40, { key: 'uname -m', seeds: 1 }],
+    ['long', 350, 360, { key: 'uname -m', seeds: 1 }],
+    ['max', 350, 360, { key: 'uname -m', seeds: 1 }],
+    ['bare', 15, 25, { key: 'uname -m', seeds: 1 }],
     ['plain', 360, 360, null],
   ]);
 });
@@ -197,13 +198,42 @@ gates:
   assert.deepEqual(names(selectGates(c, { event: 'push', changedFiles: ['README.md'] })), ['any']);
 });
 
+// A seed run gives a cache gate with seeds: N that many jobs, each on whatever runner GitHub gives it; every other run
+// gives it one, as it does every gate.
+test('planOutput gives a cache gate its seeds on a seed run only, each a job of the gate\'s own name', () => {
+  const c = parseConfig(`
+version: 1
+gates:
+  - {name: gpu, run: x, timeout: 20, cache: {key: uname -m, seeds: 3}, artifacts: [out/**]}
+  - {name: one, run: x, cache: {key: uname -m}}
+  - {name: img, run: x, build_cache: gha}
+`, { isPrivate: false });
+  const jobs = (out) => out.gates.map((g) => [g.name, g.job, g.seed]);
+  const seed = planOutput(c, c.gates, { seeding: true });
+  assert.deepEqual(jobs(seed), [
+    ['gpu', 'gpu', null],
+    ['gpu', 'gpu (seed 2/3)', 2],
+    ['gpu', 'gpu (seed 3/3)', 3],
+    ['one', 'one', null],
+    ['img', 'img', null],
+  ]);
+  // A copy is the gate's job in all but its name and number.
+  const { job, seed: k, ...copy } = seed.gates[2];
+  const { job: _, seed: __, ...own } = seed.gates[0];
+  assert.deepEqual(copy, own);
+  assert.equal(own.job_timeout, 30);
+  // The run is told each gate once.
+  assert.deepEqual(seed.selected, ['gpu', 'one', 'img']);
+  assert.deepEqual(jobs(planOutput(c, c.gates)), [['gpu', 'gpu', null], ['one', 'one', null], ['img', 'img', null]]);
+});
+
 test('planOutput says whether the build cache is written', () => {
   assert.equal(planOutput(config, [], { cacheWrite: true }).cache_write, true);
   assert.equal(planOutput(config, []).cache_write, false);
 });
 
 test('planOutput of an empty selection says so', () => {
-  assert.deepEqual(planOutput(config, []), { gates: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: false, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(planOutput(config, []), { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: false, apt_cache: '', apt_warm: [] });
 });
 
 // The package cache (docs/adopting.md, "Package cache"): its key names the declared apt set, whatever the order or
