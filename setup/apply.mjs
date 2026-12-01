@@ -2,7 +2,8 @@
 // Apply a repository's CI environment in a job or a bake. No dependencies beyond the kit's vendored parser:
 // the action runs on the runner's own Node, before a project has installed any tooling.
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
 import { readFile, realpath, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -26,13 +27,19 @@ const APT_UPDATE_BOUND_S = 120;
 // itself is never skipped.
 const CASK_CHECKSUM_TRIES = 3;
 // The mirror search asks at most this many mirrors, in the Metalink's order, and downloads at most two of them (a dmg
-// can be hundreds of MB); a probe has seconds, a download minutes.
-const MIRROR_ASKS = 8, MIRROR_DOWNLOADS = 2, MIRROR_PROBE_S = 15, MIRROR_DOWNLOAD_S = 300;
+// can be hundreds of MB); a probe has seconds. One install's searches, whatever casks it refused, share a budget of four
+// minutes, past which the evict-and-retry runs: a hosted runner fetches a 300 MB dmg in well under one, and the rest of
+// the job's setup limit stays with Homebrew's own tries. A Metalink is read up to 1 MiB (LibreOffice's is ~80 KB).
+const MIRROR_ASKS = 8, MIRROR_DOWNLOADS = 2, MIRROR_PROBE_S = 15, MIRROR_BUDGET_S = 240, METALINK_MAX_BYTES = 1 << 20;
 const unique = (list) => [...new Set(list)];
 const missingIsNone = (error) => { if (error.code === 'ENOENT') return null; throw error; };
 const lines = (text) => text.split(/\r?\n/).filter(Boolean);
 const escapeMessage = (text) => text.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
 const annotation = (kind, message) => console.log(`::${kind}::${escapeMessage(message)}`);
+// A log line carrying a server's text: no control character survives to start a line the runner would read as a command.
+const printable = (text) => String(text).replace(/[\x00-\x1f\x7f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
+// A URL from a Metalink or a cask is used whole or not at all: no whitespace or control character inside it.
+const plainUrl = (url) => /^https?:\/\/[^\s\x00-\x1f\x7f]+$/.test(url);
 export const reportError = (error) => {
   console.error(`::error::${escapeMessage(`ci-kit setup: ${error.message}`)}`);
   process.exitCode = 1;
@@ -58,11 +65,22 @@ function readMetalink(xml) {
   if (!file) return null;
   const urls = [...file.matchAll(/<url\b([^>]*)>([^<]+)<\/url>/g)]
     .map(([, attributes, url]) => ({ url: url.trim().replaceAll('&amp;', '&'), priority: Number(/\bpriority="(\d+)"/.exec(attributes)?.[1] ?? Infinity) }))
-    .filter(({ url }) => /^https?:\/\//.test(url))
+    .filter(({ url }) => plainUrl(url))
     .sort((a, b) => a.priority - b.priority)
     .map(({ url }) => url);
   const sha256 = /<hash\s+type="sha-256"\s*>\s*([a-fA-F0-9]{64})\s*<\/hash>/.exec(file)?.[1].toLowerCase();
   return { size: Number(/<size>\s*(\d+)\s*<\/size>/.exec(file)?.[1]), sha256, urls };
+}
+
+// A response's body as text, or null past max bytes: the rest is left unread (leaving the loop cancels the stream).
+async function readCapped(answer, max) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of answer.body ?? []) {
+    if ((size += chunk.length) > max) return null;
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 export async function applySetup({ root = process.env.GITHUB_WORKSPACE || process.cwd(), mode = 'job', install = false, skip = '', platform = process.platform } = {}) {
@@ -128,22 +146,31 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
     for (const path of paths) await rm(path, { force: true });
   }
 
-  // A refused cask whose URL publishes a Metalink (<url>.meta4) is searched for on the mirrors it lists. The authority
-  // is the cask's own sha256 (brew info reads the cask for this machine's arch). The Metalink's hash must agree, so its
-  // size describes that file and a mirror answering another size is passed over undownloaded. A file that verifies
-  // replaces the cask's entry in Homebrew's cache (the entry, never a symlink's target). Homebrew (6.0 on) installs a
-  // cached download that matches the cask's checksum without asking its URL again; an older one would ask the redirect
-  // and could replace the file. Returns the mirror the file came from, or null when nothing was placed.
-  async function caskFromMirrors(executable, name) {
-    const say = (text) => console.log(`ci-kit setup: cask ${name}: ${text}`);
+  // A refused cask whose URL publishes a Metalink (<url>.meta4) is searched for on the mirrors it lists, until the
+  // install's search budget ends (an epoch-ms deadline). The authority is the cask's own sha256 (brew info reads the cask
+  // for this machine's arch). The Metalink's hash must agree, so its size describes that file: a mirror stating another
+  // size is passed over undownloaded, and a download running past it is cut. A file that verifies replaces the cask's
+  // entry in Homebrew's cache (the entry, never a symlink's target). Homebrew (6.0 on) installs a cached download that
+  // matches the cask's checksum without asking its URL again; an older one would ask the redirect and could replace the
+  // file. Returns the mirror the file came from, or null when nothing was placed.
+  async function caskFromMirrors(executable, name, deadline) {
+    const say = (text) => console.log(printable(`ci-kit setup: cask ${name}: ${text}`));
+    const within = (ms) => AbortSignal.timeout(Math.max(1, Math.min(ms, deadline - Date.now())));
+    // A body left unread is cancelled, so an open connection cannot hold the step until its deadline.
+    const discard = (answer) => answer.body?.cancel().catch(() => {});
     const [cask] = JSON.parse(await run(executable, ['info', '--json=v2', '--cask', name], `cask info of ${name}`)).casks;
     const sha256 = cask?.sha256;
-    if (!/^[a-f0-9]{64}$/.test(sha256 ?? '') || !/^https?:\/\//.test(cask.url ?? '')) return null;
-    const metalink = await fetch(`${cask.url}.meta4`, { signal: AbortSignal.timeout(MIRROR_PROBE_S * 1000) })
-      .then(async (answer) => answer.ok ? readMetalink(await answer.text()) : null, () => null);
+    if (!/^[a-f0-9]{64}$/.test(sha256 ?? '') || !plainUrl(cask.url ?? '')) return null;
+    if (Date.now() >= deadline) { say('the mirror search has spent its time'); return null; }
+    const metalink = await fetch(`${cask.url}.meta4`, { signal: within(MIRROR_PROBE_S * 1000) }).then(async (answer) => {
+      if (!answer.ok) { await discard(answer); return null; }
+      const text = await readCapped(answer, METALINK_MAX_BYTES);
+      if (text === null) say(`its Metalink is over ${METALINK_MAX_BYTES} bytes; not read`);
+      return text === null ? null : readMetalink(text);
+    }).catch(() => null);
     if (!metalink) return null;
-    if (metalink.sha256 !== sha256) {
-      say(`its Metalink names sha256 ${metalink.sha256 ?? 'none'}, the cask ${sha256}; its mirrors are not tried`);
+    if (metalink.sha256 !== sha256 || !metalink.size) {
+      say(`its Metalink names sha256 ${metalink.sha256 ?? 'none'} and size ${metalink.size || 'none'}, the cask sha256 ${sha256}; its mirrors are not tried`);
       return null;
     }
     const { root, cached, parent } = await caskCacheEntry(executable, name);
@@ -151,30 +178,49 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
       say(`its cache entry ${cached} is not in Homebrew's cache ${root}; its mirrors are not tried`);
       return null;
     }
-    const entry = join(parent, basename(cached)), partial = join(parent, `.ci-kit-${basename(cached)}`);
+    const entry = join(parent, basename(cached));
     let downloads = 0;
     for (const mirror of metalink.urls.slice(0, MIRROR_ASKS)) {
       if (downloads === MIRROR_DOWNLOADS) break;
+      if (Date.now() >= deadline) { say('the mirror search has spent its time'); break; }
+      // The staging file is this attempt's own: a fresh name, created exclusively (never through an existing entry or
+      // link), and only a file this attempt created is removed.
+      let staged, out;
       try {
-        const head = await fetch(mirror, { method: 'HEAD', signal: AbortSignal.timeout(MIRROR_PROBE_S * 1000) });
-        const size = Number(head.headers.get('content-length'));
-        if (!head.ok || (metalink.size && size !== metalink.size)) {
+        const head = await fetch(mirror, { method: 'HEAD', signal: within(MIRROR_PROBE_S * 1000) });
+        await discard(head);
+        const length = head.headers.get('content-length')?.trim();
+        const size = length ? Number(length) : NaN; // not stated: the download's own cap and hash decide
+        if (!head.ok || (Number.isFinite(size) && size !== metalink.size)) {
           say(`${mirror} answers ${head.ok ? `${size} bytes, not ${metalink.size}` : `HTTP ${head.status}`}; passed over`);
           continue;
         }
         downloads++;
-        const answer = await fetch(mirror, { signal: AbortSignal.timeout(MIRROR_DOWNLOAD_S * 1000) });
-        if (!answer.ok) throw new Error(`HTTP ${answer.status}`);
+        const path = join(parent, `.ci-kit-${randomBytes(8).toString('hex')}-${basename(cached)}`);
+        out = createWriteStream(path, { flags: 'wx' });
+        await once(out, 'open');
+        staged = path;
+        const answer = await fetch(mirror, { signal: within(Infinity) });
+        if (!answer.ok) { await discard(answer); throw new Error(`HTTP ${answer.status}`); }
         const hash = createHash('sha256');
+        let bytes = 0;
         await pipeline(Readable.fromWeb(answer.body), async function* (chunks) {
-          for await (const chunk of chunks) { hash.update(chunk); yield chunk; }
-        }, createWriteStream(partial));
+          for await (const chunk of chunks) {
+            if ((bytes += chunk.length) > metalink.size) throw new Error(`more than the Metalink's ${metalink.size} bytes; cut`);
+            hash.update(chunk);
+            yield chunk;
+          }
+        }, out);
         const got = hash.digest('hex');
         if (got !== sha256) { say(`${mirror} holds sha256 ${got}, not the cask's; not used`); continue; }
-        await rename(partial, entry);
+        await rename(staged, entry);
+        staged = undefined;
         return mirror;
       } catch (error) { say(`${mirror}: ${error.message}`); }
-      finally { await rm(partial, { force: true }); }
+      finally {
+        out?.destroy();
+        if (staged) await rm(staged, { force: true });
+      }
     }
     return null;
   }
@@ -257,6 +303,7 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
     if (!missing.length) continue;
     const label = `${kind} install ${missing.join(', ')}`;
     const searched = new Set(); // a cask's mirrors are searched on its first refusal only
+    let searchEnds; // the install's one mirror-search budget starts at its first search
     for (let tries = 1; ; tries++) {
       try {
         await run(executable, ['install', ...(kind === 'cask' ? ['--cask'] : []), ...missing], label, true);
@@ -277,7 +324,9 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
         for (const [name] of refused) {
           if (!searched.has(name)) {
             searched.add(name);
-            const mirror = await caskFromMirrors(executable, name).catch((error) => console.log(`ci-kit setup: cask ${name}: its mirrors could not be searched: ${error.message}`));
+            searchEnds ??= Date.now() + Number(env.CI_KIT_SETUP_MIRROR_BUDGET_S || MIRROR_BUDGET_S) * 1000;
+            const mirror = await caskFromMirrors(executable, name, searchEnds)
+              .catch((error) => console.log(printable(`ci-kit setup: cask ${name}: its mirrors could not be searched: ${error.message}`)));
             if (mirror) {
               annotation('warning', `ci-kit setup: the download of cask ${name} failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); ${mirror}, listed in its Metalink, holds the file the cask names, which is placed in Homebrew's cache for the install to verify again`);
               continue;
