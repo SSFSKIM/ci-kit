@@ -47,7 +47,8 @@ const name = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
 const root = process.env.FIXTURE;
 const state = JSON.parse(fs.readFileSync(path.join(root, 'state.json')));
-fs.appendFileSync(path.join(root, 'calls'), JSON.stringify({name, args, frontend: process.env.DEBIAN_FRONTEND, noninteractive: process.env.NONINTERACTIVE}) + '\\n');
+const curlrc = process.env.HOMEBREW_CURLRC && fs.existsSync(process.env.HOMEBREW_CURLRC) ? fs.readFileSync(process.env.HOMEBREW_CURLRC, 'utf8') : null;
+fs.appendFileSync(path.join(root, 'calls'), JSON.stringify({name, args, frontend: process.env.DEBIAN_FRONTEND, noninteractive: process.env.NONINTERACTIVE, curlrc}) + '\\n');
 if (name === 'sudo') {
   if (args.shift() !== '-n') process.exit(99);
   if (args[0] === '--') args.shift();
@@ -273,6 +274,19 @@ test('a cask download that fails its checksum is removed from the cache and aske
   assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 2 of 3\)/);
 });
 
+test('the install\'s own checksum error counts as a refusal: the download is removed, asked again, and no host is kept away', (t) => {
+  const f = fixture(t, { cask: ['app'] });
+  const download = join(f.root, 'app--1.0.dmg');
+  writeFileSync(download, 'archive');
+  state(f, { brewError: '::error::app: SHA-256 mismatch%0AExpected: de94%0A  Actual: 6652%0A    File: ' + download, brewErrorTimes: 1, cache: { app: download } });
+  const r = f.run({ platform: 'darwin' });
+  successful(r);
+  assert.equal(installs(f), 2);
+  assert.equal(existsSync(download), false);
+  assert.equal(f.calls().some((c) => c.curlrc), false);
+  assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 1 of 3\); it is removed/);
+});
+
 test('a cask checksum failure on every try fails the step with Homebrew\'s message, and no other failure is asked again', (t) => {
   const f = fixture(t, { cask: ['app', '1password'] });
   state(f, { brewError: CHECKSUM, cache: { app: join(f.root, 'app--1.0.dmg') } }); // nothing cached: Homebrew removed it itself
@@ -380,6 +394,10 @@ test('a refused cask whose URL publishes a Metalink gets the file the cask names
   assert.deepEqual(server.requests(), ['GET /app.dmg.meta4', 'HEAD /other/app.dmg', 'HEAD /good/app.dmg', 'GET /good/app.dmg']);
   assert.equal(installs(f), 2);
   assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 1 of 3\); mirror 127\.0\.0\.1, listed in its Metalink, holds the file the cask names/);
+  // The install after the placement cannot reach the cask's URL, so Homebrew keeps the placed file; the first could.
+  const port = new URL(server.url).port;
+  assert.deepEqual(f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').map((c) => c.curlrc), [null, `connect-to = "127.0.0.1:${port}:127.0.0.1:9"\n`]);
+  assert.equal(readdirSync(tmpdir()).some((n) => n.startsWith('ci-kit-curlrc-') && existsSync(join(tmpdir(), n, 'curlrc')) && readFileSync(join(tmpdir(), n, 'curlrc'), 'utf8').includes(`:${port}:`)), false, 'the curl config is removed');
 });
 
 test('a mirror file that fails the cask\'s sha256 is not placed, at most two are downloaded, and the refused download is removed and asked again', async (t) => {
