@@ -6,7 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
 import { mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -333,12 +333,16 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
     let curlDir;
     try {
       for (let tries = 1; ; tries++) {
+        let extraEnv = {};
         try {
-          let extraEnv = {};
           if (pinned.size) {
             curlDir ??= await mkdtemp(join(tmpdir(), 'ci-kit-curlrc-'));
             const curlrc = join(curlDir, 'curlrc');
-            await writeFile(curlrc, unique([...pinned.values()]).map((origin) => `connect-to = "${origin}:127.0.0.1:9"\n`).join(''));
+            // A curl configuration the runner already gives Homebrew (a path, or the legacy flag for ~/.curlrc) stays in
+            // force: Homebrew loads only the file HOMEBREW_CURLRC names.
+            const prior = env.HOMEBREW_CURLRC?.startsWith('/') ? env.HOMEBREW_CURLRC : env.HOMEBREW_CURLRC ? join(homedir(), '.curlrc') : null;
+            const kept = prior ? await readFile(prior, 'utf8').catch(() => '') : '';
+            await writeFile(curlrc, (kept && !kept.endsWith('\n') ? `${kept}\n` : kept) + unique([...pinned.values()]).map((origin) => `connect-to = "${origin}:127.0.0.1:9"\n`).join(''));
             extraEnv = { HOMEBREW_CURLRC: curlrc };
             console.log(`ci-kit setup: this install keeps away from ${unique([...pinned.values()]).join(', ')}, so Homebrew uses the download placed in its cache`);
           }
@@ -350,6 +354,14 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
           const said = e.message.startsWith(label) ? e.message.slice(label.length) : e.message;
           if (kind === 'cask' && /sudo: |\bPassword:|a password is required|a terminal is required/i.test(said)) {
             throw new Error(`cask ${missing.join(', ')} needs an administrator to install it on this machine; perform a manual install. ${e.message}`);
+          }
+          // An install that kept away from a host and still failed (another cask in it needed that host, or Homebrew
+          // looked for the placed file under another name) is asked again with every host reachable.
+          if (extraEnv.HOMEBREW_CURLRC) {
+            pinned.clear();
+            if (tries >= CASK_CHECKSUM_TRIES) throw e;
+            annotation('warning', `ci-kit setup: the install that kept away from the refused cask's host failed (try ${tries} of ${CASK_CHECKSUM_TRIES}); it is asked again with every host reachable`);
+            continue;
           }
           // Homebrew names the refused cask by its bare token. It is evicted under the declared name (which may carry a
           // tap) when exactly one missing cask has that token; anything else is not ours to guess, and the failure stands.

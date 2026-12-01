@@ -74,7 +74,8 @@ if (name === 'brew') {
   else if (args[0] === 'install') {
     // state.brewErrorTimes: only the first n installs fail (this call is already in the calls file).
     const installs = fs.readFileSync(path.join(root, 'calls'), 'utf8').trim().split('\\n').map(JSON.parse).filter((c) => c.name === 'brew' && c.args[0] === 'install').length;
-    err = installs > (state.brewErrorTimes ?? Infinity) ? '' : state.brewError ?? ''; code = err ? 1 : 0;
+    // state.brewErrors: the nth install's error ('' for success), in place of the two above.
+    err = state.brewErrors ? state.brewErrors[installs - 1] ?? '' : installs > (state.brewErrorTimes ?? Infinity) ? '' : state.brewError ?? ''; code = err ? 1 : 0;
   }
   if (['list', 'info'].includes(args[0]) && state.queryCode) code = state.queryCode;
 }
@@ -285,6 +286,19 @@ test('the install\'s own checksum error counts as a refusal: the download is rem
   assert.equal(existsSync(download), false);
   assert.equal(f.calls().some((c) => c.curlrc), false);
   assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 1 of 3\); it is removed/);
+});
+
+test('an install that kept away from the cask\'s host and still failed is asked again with every host reachable, under the runner\'s own curl configuration', async (t) => {
+  const server = await mirrors(t, { 'good/app.dmg': NAMED });
+  writeFileSync(join(server.dir, 'app.dmg.meta4'), metalink({ size: NAMED.length, sha256: sha(NAMED), urls: [[1, `${server.url}/good/app.dmg`]] }));
+  const f = refusedCask(t, { url: `${server.url}/app.dmg`, sha256: sha(NAMED) });
+  state(f, { ...JSON.parse(readFileSync(join(f.root, 'state.json'), 'utf8')), brewErrors: [CHECKSUM, 'Error: Download failed: https://elsewhere/other.dmg'] });
+  writeFileSync(join(f.root, 'runner.curlrc'), 'cacert = /etc/runner-ca.pem');
+  const r = f.run({ platform: 'darwin' }, { HOMEBREW_CURLRC: join(f.root, 'runner.curlrc') });
+  successful(r);
+  const port = new URL(server.url).port;
+  assert.deepEqual(f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').map((c) => c.curlrc), ['cacert = /etc/runner-ca.pem', `cacert = /etc/runner-ca.pem\nconnect-to = "127.0.0.1:${port}:127.0.0.1:9"\n`, 'cacert = /etc/runner-ca.pem']);
+  assert.match(r.stdout, /::warning::ci-kit setup: the install that kept away from the refused cask's host failed \(try 2 of 3\); it is asked again with every host reachable/);
 });
 
 test('a cask checksum failure on every try fails the step with Homebrew\'s message, and no other failure is asked again', (t) => {
