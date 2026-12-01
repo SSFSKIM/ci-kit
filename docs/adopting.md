@@ -452,22 +452,27 @@ parity gate, which draws on lavapipe, Mesa's software Vulkan driver:
 ```yaml
   - name: gpu-parity
     run: |
-      export MESA_SHADER_CACHE_DIR="$CI_KIT_CACHE_DIR"
+      export MESA_SHADER_CACHE_DIR="$CI_KIT_CACHE_DIR" MESA_SHADER_CACHE_MAX_SIZE=256M
       npm run test:gpu
-    timeout: 20
+    timeout: 60
     cache:
-      key: grep -m1 'model name' /proc/cpuinfo
+      key: echo lavapipe
 ```
 
 lavapipe compiles each shader to native code for the CPU it runs on, and keeps what it compiled in
 `MESA_SHADER_CACHE_DIR`. On a hosted runner's AMD EPYC 7763 (Mesa 26.0.8), a cold directory took the first draw
-1562.8 s and the whole measurement 2009 s; the same directory reused, 1.2 s and 334 s. It held 6.4 MB.
+1562.8 s and the whole measurement 2009 s; the same directory reused, 1.2 s and 334 s. It held 6.4 MB. Mesa files
+that code apart by CPU itself: llvmpipe's cache id hashes the CPU count, its x86 family, the cache line and every
+feature bit from SSE to AVX-512 (`lp_disk_cache_create` in Mesa 26.0.8's `lp_screen.c`). So one entry serves every
+runner class as the union of what each compiled, and `MESA_SHADER_CACHE_MAX_SIZE` bounds it, Mesa evicting the
+least recently used.
 
 - **The key.** What the command prints, hashed, names the entry with the gate, the runner's OS and its architecture
-  (`ci-kit-dir-v1-<gate>-<os>-<arch>-<hash>`). Put in it what makes an entry useless somewhere else: lavapipe's code
-  is the CPU's, so the key is the CPU model, and each CPU class GitHub's runners come in has an entry of its own.
-  What the cache tells apart itself needs no key: Mesa's entry names include its build, so after a Mesa update its
-  lookups miss and the run fills the directory again. A key command that fails or prints nothing leaves the gate
+  (`ci-kit-dir-v1-<gate>-<os>-<arch>-<hash>`). Put in it what makes an entry useless somewhere else and the cache
+  does not tell apart itself. Mesa's does both for lavapipe: its entry names include its build and the CPU's
+  features, so after a Mesa update, or on a CPU no run has drawn on yet, its lookups miss and the run adds to the
+  directory, and the key can be constant. A key that names the runner's class (its CPU model, say) gives each class
+  an entry of its own instead, for a cache that would replay one CPU's code on another. A key command that fails or prints nothing leaves the gate
   without its cache for that run, with a notice, and never fails it; `CI_KIT_CACHE_DIR` still names an empty
   directory. The key command runs as `run` does, in the gate's `env` and with `CI_KIT_BASE`, `CI_KIT_HEAD` and
   `CI_KIT_GATES`; `install` runs before it and does not see `CI_KIT_CACHE_DIR`.
@@ -508,12 +513,14 @@ lavapipe compiles each shader to native code for the CPU it runs on, and keeps w
   call pushes a ref of its own, so what it saves serves only a re-run of that run. What every ref reads is the
   default branch's, so a cache gate joins the build cache's seeds: with the default branch in the caller's `push` and
   a schedule ([Build cache](#build-cache) has the lines), a schedule plans every `cache` gate and a push to the
-  default branch the ones whose `paths` it changed. A seed fills the entry of its own runner's key (its CPU class, in
-  the example); the others fill as runs land on them.
+  default branch the ones whose `paths` it changed. For a key that names the runner's class, a seed fills only the
+  entry of the class it lands on; the others fill as runs land on them.
 - **`seeds: N`** (`cache: {key: ..., seeds: 4}`, 1 to 8, default 1) gives the gate N jobs in each seed, so that one
-  seed can fill the entries of several runner classes. GitHub's hosted Linux runners come in CPU classes a job cannot
-  choose, and a pull request that lands on a class the default branch has no entry for runs cold (in the example, a
-  26-minute first draw). The first job is the gate's own and runs as a seed always has. The others are named
+  seed can fill the entries of several runner classes, for a key that names the class. GitHub's hosted Linux runners
+  come in CPU classes a job cannot choose, and a pull request that lands on a class the default branch has no entry
+  for runs cold (for lavapipe keyed by CPU model, a 26-minute first draw). It is no use with a key every class shares,
+  as the example's: every copy would find the shared entry and stop, and parallel saves of one key keep only the
+  newest's additions. The first job is the gate's own and runs as a seed always has. The others are named
   `<gate> (seed k/N)` and run the same steps up to the restore. When the restore brings an entry, that class is
   seeded: the copy stops there and passes, with one line in its summary. When it brings none, or the key command
   fails, the copy runs the gate and saves, as the gate's own job does. A copy's green says only that its class is
