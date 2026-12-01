@@ -379,7 +379,7 @@ test('a refused cask whose URL publishes a Metalink gets the file the cask names
   assert.deepEqual(readdirSync(f.downloads).sort(), ['.ci-kit-abc--app.dmg', 'abc--app.dmg'], 'no staging file of this run is left');
   assert.deepEqual(server.requests(), ['GET /app.dmg.meta4', 'HEAD /other/app.dmg', 'HEAD /good/app.dmg', 'GET /good/app.dmg']);
   assert.equal(installs(f), 2);
-  assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 1 of 3\); http:\/\/127\.0\.0\.1:\d+\/good\/app\.dmg, listed in its Metalink, holds the file the cask names/);
+  assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 1 of 3\); mirror 127\.0\.0\.1, listed in its Metalink, holds the file the cask names/);
 });
 
 test('a mirror file that fails the cask\'s sha256 is not placed, at most two are downloaded, and the refused download is removed and asked again', async (t) => {
@@ -389,7 +389,7 @@ test('a mirror file that fails the cask\'s sha256 is not placed, at most two are
   const r = f.run({ platform: 'darwin' });
   successful(r);
   assert.deepEqual(server.requests(), ['GET /app.dmg.meta4', 'HEAD /m1/app.dmg', 'GET /m1/app.dmg', 'HEAD /m2/app.dmg', 'GET /m2/app.dmg']);
-  assert.match(r.stdout, new RegExp(`/m1/app\\.dmg holds sha256 ${sha(FORGED)}, not the cask's; not used`));
+  assert.match(r.stdout, new RegExp(`cask app: 127\\.0\\.0\\.1 holds sha256 ${sha(FORGED)}, not the cask's; not used`));
   assert.deepEqual(readdirSync(f.downloads), [], 'neither the refused download nor a partial one is left');
   assert.equal(installs(f), 2);
   assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 1 of 3\); it is removed from Homebrew's cache and the install asked again/);
@@ -417,35 +417,49 @@ test('without a Metalink naming the cask\'s sha256, the refused download is remo
   const big = refusedCask(t, { url: `${server.url}/big.dmg`, sha256: sha(NAMED) });
   assert.match(big.run({ platform: 'darwin' }).stdout, /its Metalink is over 1048576 bytes; not read/);
   assert.equal(existsSync(big.entry), false);
-  assert.deepEqual(server.requests(), ['GET /plain.dmg.meta4', 'GET /app.dmg.meta4', 'GET /big.dmg.meta4']);
+  // A size past 8 GiB is not believed.
+  writeFileSync(join(server.dir, 'huge.dmg.meta4'), metalink({ size: 9 * 2 ** 30, sha256: sha(NAMED), urls: [[1, `${server.url}/good/app.dmg`]] }));
+  const huge = refusedCask(t, { url: `${server.url}/huge.dmg`, sha256: sha(NAMED) });
+  assert.match(huge.run({ platform: 'darwin' }).stdout, new RegExp(`its Metalink names sha256 ${sha(NAMED)} and size ${9 * 2 ** 30}, the cask sha256 ${sha(NAMED)}; its mirrors are not tried`));
+  assert.equal(existsSync(huge.entry), false);
+  assert.deepEqual(server.requests(), ['GET /plain.dmg.meta4', 'GET /app.dmg.meta4', 'GET /big.dmg.meta4', 'GET /huge.dmg.meta4']);
 });
 
-test('a mirror URL with a line break is never asked or printed raw; a mirror stating no length is downloaded, and cut past the Metalink\'s size', async (t) => {
+test('a mirror URL with a line break is never asked, none is printed, and a mirror stating no length is downloaded, and cut past the Metalink\'s size', async (t) => {
   const server = await mirrors(t, { 'nolength-long/app.dmg': RERELEASED, 'nolength/app.dmg': NAMED });
-  const urls = [[0, `${server.url}/x\n::error::injected`], [1, `${server.url}/nolength-long/app.dmg`], [2, `${server.url}/nolength/app.dmg`]];
+  const urls = [[0, `${server.url}/x\n::error::injected`], [1, `${server.url}/x##[error]injected`], [2, `${server.url}/nolength-long/app.dmg`], [3, `${server.url}/nolength/app.dmg`]];
   writeFileSync(join(server.dir, 'app.dmg.meta4'), metalink({ size: NAMED.length, sha256: sha(NAMED), urls }));
   const f = refusedCask(t, { url: `${server.url}/app.dmg`, sha256: sha(NAMED) });
   const r = f.run({ platform: 'darwin' });
   successful(r);
   assert.doesNotMatch(r.stdout, /^::error::/m);
-  assert.deepEqual(server.requests(), ['GET /app.dmg.meta4', 'HEAD /nolength-long/app.dmg', 'GET /nolength-long/app.dmg', 'HEAD /nolength/app.dmg', 'GET /nolength/app.dmg']);
-  assert.match(r.stdout, new RegExp(`/nolength-long/app\\.dmg: more than the Metalink's ${NAMED.length} bytes; cut`));
+  assert.doesNotMatch(r.stdout + r.stderr, /##\[/);
+  assert.deepEqual(server.requests(), ['GET /app.dmg.meta4', 'HEAD /x', 'HEAD /nolength-long/app.dmg', 'GET /nolength-long/app.dmg', 'HEAD /nolength/app.dmg', 'GET /nolength/app.dmg']);
+  assert.match(r.stdout, /cask app: 127\.0\.0\.1 answers HTTP 404; passed over/);
+  assert.match(r.stdout, new RegExp(`cask app: 127\\.0\\.0\\.1: more than the Metalink's ${NAMED.length} bytes; cut`));
   assert.equal(readFileSync(f.entry, 'utf8'), NAMED);
   assert.deepEqual(readdirSync(f.downloads), ['abc--app.dmg']);
 });
 
-test('the mirror search has one budget for the install, past which the refused download is removed and asked again', async (t) => {
+test('the mirror search has one budget for the install: a cask refused after it is spent goes straight to the old retry', async (t) => {
   const server = await mirrors(t, { 'good/app.dmg': NAMED });
   writeFileSync(join(server.dir, 'app.dmg.meta4'), metalink({ size: NAMED.length, sha256: sha(NAMED), urls: [[1, `${server.url}/stall/app.dmg`], [2, `${server.url}/good/app.dmg`]] }));
-  const f = refusedCask(t, { url: `${server.url}/app.dmg`, sha256: sha(NAMED) });
+  const f = fixture(t, { cask: ['app', 'other'] });
+  const downloads = join(f.root, 'cache/downloads'), entries = { app: join(downloads, 'abc--app.dmg'), other: join(downloads, 'def--other.dmg') };
+  mkdirSync(downloads, { recursive: true });
+  for (const entry of Object.values(entries)) writeFileSync(entry, RERELEASED);
+  const info = Object.fromEntries(['app', 'other'].map((token) => [token, { token, url: `${server.url}/${token}.dmg`, sha256: sha(NAMED) }]));
+  state(f, { brewError: `${CHECKSUM}\nError: Cask other (2.0) reports different checksum: 11bb`, brewErrorTimes: 1, cacheRoot: join(f.root, 'cache'), cache: entries, info });
   const started = Date.now();
   const r = f.run({ platform: 'darwin' }, { CI_KIT_SETUP_MIRROR_BUDGET_S: '1' });
   successful(r);
   assert.ok(Date.now() - started < 10_000, 'the stalled mirror held the step past the budget');
   assert.deepEqual(server.requests(), ['GET /app.dmg.meta4', 'HEAD /stall/app.dmg']);
+  assert.deepEqual(f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'info').map((c) => c.args.join(' ')), ['info --json=v2 --installed --cask', 'info --json=v2 --cask app'], 'nothing is spawned for other once the budget is spent');
   assert.match(r.stdout, /cask app: the mirror search has spent its time/);
-  assert.equal(existsSync(f.entry), false);
-  assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 1 of 3\); it is removed from Homebrew's cache and the install asked again/);
+  assert.match(r.stdout, /cask other: the mirror search has spent its time/);
+  assert.equal(existsSync(entries.app) || existsSync(entries.other), false);
+  assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app, other failed its checksum \(try 1 of 3\); it is removed from Homebrew's cache and the install asked again/);
 });
 
 test('a package-manager query failure is not mistaken for an empty image', (t) => {
