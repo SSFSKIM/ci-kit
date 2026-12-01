@@ -520,9 +520,9 @@ lavapipe compiles each shader to native code for the CPU it runs on, and keeps w
   seeded.
   - **The odds.** A class a job draws with probability p is missed by a seed with probability (1 − p)^N. With two
     classes drawn 50/50, that is 0.5^N, so a seed fills both with probability 1 − 2 × 0.5^N: 3 in 4 at N = 3, 7 in 8
-    at N = 4. A rarer class takes more: one drawn 1 time in 6 is missed by a seed of 4 about half the time. The mix
-    moves: on 2026-12-01 six hosted Linux jobs drew AMD EPYC 9V45 four times, 9V74 once and Intel Xeon 6973P-C once,
-    where the example's measurement had drawn an EPYC 7763. A seed's copies log their key, so its runs show the mix.
+    at N = 4. A rarer class takes more: one drawn 1 time in 6 is missed by a seed of 4 about half the time. There are
+    more than two: on 2026-12-01 twelve hosted Linux jobs drew five, AMD EPYC 9V45 five times, EPYC 9V74, EPYC 7763
+    and Intel Xeon 6975P-C twice each, and Xeon 6973P-C once. Every job logs its key, so a seed's runs show the mix.
   - **The cost.** N − 1 more jobs in each seed. On a seeded class, a copy costs its setup, its install and the
     entry's download; on a class without one, a cold run. Two copies on the same class fill it side by side, and the
     runs after them read the newer entry.
