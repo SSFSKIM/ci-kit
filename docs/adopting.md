@@ -134,9 +134,10 @@ tried again, three times in all: a vendor's redirect can pick a mirror holding a
 names, and can keep picking it for one runner. When the cask's URL publishes a Metalink (`<url>.meta4`, as
 LibreOffice's download redirector does) naming the cask's sha256, the first refusal has a few of its mirrors searched
 (four minutes at most per install) for the file the cask names; a copy matching the cask's own sha256 goes into
-Homebrew's cache, which Homebrew 6 or later installs from without asking the redirect again (an older Homebrew may
-fetch it again). Otherwise the download is removed from Homebrew's cache and the install asked again. The checksum is
-never skipped: Homebrew verifies every file it installs.
+Homebrew's cache, and the next install runs with curl unable to reach the cask's host (`HOMEBREW_CURLRC`), so Homebrew
+installs the cached file instead of asking the redirect again, which could replace it. Otherwise the download is
+removed from Homebrew's cache and the install asked again. The checksum is never skipped: Homebrew verifies every file
+it installs.
 
 #### Repositories with their own workflow
 

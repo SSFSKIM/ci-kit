@@ -5,7 +5,8 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
-import { readFile, realpath, rename, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -24,7 +25,11 @@ const APT_UPDATE_BOUND_S = 120;
 // it is removed and the install asked again, which asks the redirect anew. That alone can lose: the redirect's choice
 // can stay with a runner (a hosted Mac drew the re-released file on all three tries, 2026-12-01), so an address that
 // publishes a Metalink has its mirrors searched first for the file the cask names (caskFromMirrors). The checksum
-// itself is never skipped.
+// itself is never skipped. A placed file must then survive the install: Homebrew asks the cask's URL before using its
+// cache, and a cached file whose size differs from the redirect's Content-Length is downloaded again (a hosted Mac,
+// 2026-12-01: the placed file passed the fetch, then the install drew the re-released one). So the install after a
+// placement runs with curl unable to reach the cask's host (HOMEBREW_CURLRC, connect-to an unused local port), and
+// Homebrew, when that request fails, uses the download it has cached, verifying it against the cask.
 const CASK_CHECKSUM_TRIES = 3;
 // The mirror search asks at most this many mirrors, in the Metalink's order, and downloads at most two of them (a dmg
 // can be hundreds of MB); a probe has seconds. One install's searches, whatever casks it refused, share a budget of four
@@ -121,12 +126,12 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
   const context = { cwd: root, env };
   // Executable overrides, not shell fragments: tests use real subprocesses without invoking apt or Homebrew.
   const bin = (name, fallback) => env[`CI_KIT_SETUP_${name}`] || fallback;
-  async function attempt(executable, args, label, stream = false) {
-    try { return await command(executable, args, { ...context, stream }); }
+  async function attempt(executable, args, label, stream = false, extraEnv = {}) {
+    try { return await command(executable, args, { ...context, env: { ...env, ...extraEnv }, stream }); }
     catch (e) { throw new Error(`${label}: ${e.message}`); }
   }
-  async function run(executable, args, label, stream = false) {
-    const result = await attempt(executable, args, label, stream);
+  async function run(executable, args, label, stream = false, extraEnv = {}) {
+    const result = await attempt(executable, args, label, stream, extraEnv);
     if (result.code !== 0) {
       throw new Error(`${label} failed (${result.signal || result.code}): ${result.stderr.trim() || result.stdout.trim()}`);
     }
@@ -161,8 +166,8 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
   // size is passed over undownloaded, and a download running past it is cut. A file that verifies replaces the cask's
   // entry in Homebrew's cache (the entry, never a symlink's target). Homebrew (6.0 on) installs a cached download that
   // matches the cask's checksum without asking its URL again; an older one would ask the redirect and could replace the
-  // file. Returns the host of the mirror the file came from, or null when nothing was placed. Past the deadline it spawns
-  // nothing more and returns null.
+  // file. Returns the host of the mirror the file came from and the cask URL's origin (host and port, for the install to
+  // keep away from), or null when nothing was placed. Past the deadline it spawns nothing more and returns null.
   async function caskFromMirrors(executable, name, deadline) {
     const say = (text) => console.log(printable(`ci-kit setup: cask ${name}: ${text}`));
     const spent = () => {
@@ -176,7 +181,10 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
     if (spent()) return null;
     const [cask] = JSON.parse(await run(executable, ['info', '--json=v2', '--cask', name], `cask info of ${name}`)).casks;
     const sha256 = cask?.sha256;
-    if (!/^[a-f0-9]{64}$/.test(sha256 ?? '') || !plainUrl(cask.url ?? '')) return null;
+    if (!/^[a-f0-9]{64}$/.test(sha256 ?? '') || !plainUrl(cask.url ?? '') || !URL.canParse(cask.url)) return null;
+    const where = new URL(cask.url);
+    if (!/^[a-z0-9.-]+$/i.test(where.hostname)) return null; // it goes into a curl config line
+    const origin = `${where.hostname}:${where.port || (where.protocol === 'https:' ? 443 : 80)}`;
     const metalink = await fetch(`${cask.url}.meta4`, { signal: within(MIRROR_PROBE_S * 1000) }).then(async (answer) => {
       if (!answer.ok) { await discard(answer); return null; }
       const text = await readCapped(answer, METALINK_MAX_BYTES);
@@ -232,7 +240,7 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
         if (got !== sha256) { say(`${host} holds sha256 ${got}, not the cask's; not used`); continue; }
         await rename(staged, entry);
         staged = undefined;
-        return host;
+        return { host, origin };
       } catch (error) { say(`${host}: ${error.message}`); }
       finally {
         out?.destroy();
@@ -321,41 +329,69 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
     const label = `${kind} install ${missing.join(', ')}`;
     const searched = new Set(); // a cask's mirrors are searched on its first refusal only
     let searchEnds; // the install's one mirror-search budget starts at its first search
-    for (let tries = 1; ; tries++) {
-      try {
-        await run(executable, ['install', ...(kind === 'cask' ? ['--cask'] : []), ...missing], label, true);
-        break;
-      } catch (e) {
-        // Homebrew's own words, without the label's package names, and its prompts' exact forms: a cask called
-        // 1password is not a password prompt. A prompt ends the step even beside a checksum failure of another cask.
-        const said = e.message.startsWith(label) ? e.message.slice(label.length) : e.message;
-        if (kind === 'cask' && /sudo: |\bPassword:|a password is required|a terminal is required/i.test(said)) {
-          throw new Error(`cask ${missing.join(', ')} needs an administrator to install it on this machine; perform a manual install. ${e.message}`);
-        }
-        // Homebrew names the refused cask by its bare token. It is evicted under the declared name (which may carry a
-        // tap) when exactly one missing cask has that token; anything else is not ours to guess, and the failure stands.
-        const tokens = kind === 'cask' ? unique([...said.matchAll(/Cask ([a-z0-9][\w@+.-]*) \([^)]*\) reports different checksum/g)].map((match) => match[1])) : [];
-        const refused = tokens.map((token) => missing.filter((name) => name.split('/').at(-1) === token));
-        if (!tokens.length || refused.some((names) => names.length !== 1) || tries >= CASK_CHECKSUM_TRIES) throw e;
-        const evicted = [];
-        for (const [name] of refused) {
-          if (!searched.has(name)) {
-            searched.add(name);
-            searchEnds ??= Date.now() + Number(env.CI_KIT_SETUP_MIRROR_BUDGET_S || MIRROR_BUDGET_S) * 1000;
-            const host = await caskFromMirrors(executable, name, searchEnds)
-              .catch((error) => console.log(printable(`ci-kit setup: cask ${name}: its mirrors could not be searched: ${error.message}`)));
-            if (host) {
-              annotation('warning', `ci-kit setup: the download of cask ${name} failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); mirror ${host}, listed in its Metalink, holds the file the cask names, which is placed in Homebrew's cache for the install to verify again`);
-              continue;
-            }
+    const pinned = new Map(); // a cask whose placed download the install must use -> its URL's origin
+    let curlDir;
+    try {
+      for (let tries = 1; ; tries++) {
+        let extraEnv = {};
+        try {
+          if (pinned.size) {
+            curlDir ??= await mkdtemp(join(tmpdir(), 'ci-kit-curlrc-'));
+            const curlrc = join(curlDir, 'curlrc');
+            // A curl configuration the runner already gives Homebrew (a path, or the legacy flag for ~/.curlrc) stays in
+            // force: Homebrew loads only the file HOMEBREW_CURLRC names.
+            const prior = env.HOMEBREW_CURLRC?.startsWith('/') ? env.HOMEBREW_CURLRC : env.HOMEBREW_CURLRC ? join(homedir(), '.curlrc') : null;
+            const kept = prior ? await readFile(prior, 'utf8').catch(() => '') : '';
+            await writeFile(curlrc, (kept && !kept.endsWith('\n') ? `${kept}\n` : kept) + unique([...pinned.values()]).map((origin) => `connect-to = "${origin}:127.0.0.1:9"\n`).join(''));
+            extraEnv = { HOMEBREW_CURLRC: curlrc };
+            console.log(`ci-kit setup: this install keeps away from ${unique([...pinned.values()]).join(', ')}, so Homebrew uses the download placed in its cache`);
           }
-          try { await evictCaskDownload(executable, name); }
-          catch (cleanup) { throw new Error(`${e.message}\nThe refused download could not be removed for another try: ${cleanup.message}`); }
-          evicted.push(name);
+          await run(executable, ['install', ...(kind === 'cask' ? ['--cask'] : []), ...missing], label, true, extraEnv);
+          break;
+        } catch (e) {
+          // Homebrew's own words, without the label's package names, and its prompts' exact forms: a cask called
+          // 1password is not a password prompt. A prompt ends the step even beside a checksum failure of another cask.
+          const said = e.message.startsWith(label) ? e.message.slice(label.length) : e.message;
+          if (kind === 'cask' && /sudo: |\bPassword:|a password is required|a terminal is required/i.test(said)) {
+            throw new Error(`cask ${missing.join(', ')} needs an administrator to install it on this machine; perform a manual install. ${e.message}`);
+          }
+          // An install that kept away from a host and still failed (another cask in it needed that host, or Homebrew
+          // looked for the placed file under another name) is asked again with every host reachable.
+          if (extraEnv.HOMEBREW_CURLRC) {
+            pinned.clear();
+            if (tries >= CASK_CHECKSUM_TRIES) throw e;
+            annotation('warning', `ci-kit setup: the install that kept away from the refused cask's host failed (try ${tries} of ${CASK_CHECKSUM_TRIES}); it is asked again with every host reachable`);
+            continue;
+          }
+          // Homebrew names the refused cask by its bare token. It is evicted under the declared name (which may carry a
+          // tap) when exactly one missing cask has that token; anything else is not ours to guess, and the failure stands.
+          // Two forms: the download's own check, and the install's ("<token>: SHA-256 mismatch", as an annotation in Actions).
+          const tokens = kind === 'cask' ? unique([...said.matchAll(/Cask ([a-z0-9][\w@+.-]*) \([^)]*\) reports different checksum|(?<![\w@+.-])([a-z0-9][\w@+.-]*): SHA-256 mismatch/g)].map((match) => match[1] ?? match[2])) : [];
+          const refused = tokens.map((token) => missing.filter((name) => name.split('/').at(-1) === token));
+          if (!tokens.length || refused.some((names) => names.length !== 1) || tries >= CASK_CHECKSUM_TRIES) throw e;
+          const evicted = [];
+          for (const [name] of refused) {
+            if (!searched.has(name)) {
+              searched.add(name);
+              searchEnds ??= Date.now() + Number(env.CI_KIT_SETUP_MIRROR_BUDGET_S || MIRROR_BUDGET_S) * 1000;
+              const found = await caskFromMirrors(executable, name, searchEnds)
+                .catch((error) => console.log(printable(`ci-kit setup: cask ${name}: its mirrors could not be searched: ${error.message}`)));
+              const host = found?.host;
+              if (found) {
+                pinned.set(name, found.origin);
+                annotation('warning', `ci-kit setup: the download of cask ${name} failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); mirror ${host}, listed in its Metalink, holds the file the cask names, which is placed in Homebrew's cache for the install to verify again`);
+                continue;
+              }
+            }
+            try { await evictCaskDownload(executable, name); }
+            catch (cleanup) { throw new Error(`${e.message}\nThe refused download could not be removed for another try: ${cleanup.message}`); }
+            pinned.delete(name); // evicted: the next install must reach its URL again
+            evicted.push(name);
+          }
+          if (evicted.length) annotation('warning', `ci-kit setup: the download of cask ${evicted.join(', ')} failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); it is removed from Homebrew's cache and the install asked again`);
         }
-        if (evicted.length) annotation('warning', `ci-kit setup: the download of cask ${evicted.join(', ')} failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); it is removed from Homebrew's cache and the install asked again`);
       }
-    }
+    } finally { if (curlDir) await rm(curlDir, { recursive: true, force: true }); }
     installed.push(...missing.map((name) => `${kind}:${name}`));
     if (kind === 'cask') {
       // brew list <casks> prints artifact paths (possibly Caskroom symlinks), followed by their size in parentheses.
