@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, symlinkSync, rmSync } from 'node:fs';
+import { mkdtempSync, symlinkSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildRoles, fisTemplate, ensureRole, setupAccount, identityClaims, publicAccessBlock, reportLifecycle } from '../../ec2/setup-lib.mjs';
-import { billingInput, dryRunInput, selectAccount } from '../../ec2/setup-proof.mjs';
+import { billingInput, dryRunInput, selectAccount, defaultServiceAccount } from '../../ec2/setup-proof.mjs';
 
 const config = {
   account: '290475840169', region: 'us-east-2', security_group: 'sg-pool', report_bucket: 'ci-kit-ec2-reports-290475840169',
@@ -427,4 +427,10 @@ test('Spot interruption status is readable only by the launcher in the configure
   assert.equal(allowed(roles.launcher.policy, action, '*', ctx({ 'aws:RequestedRegion': 'us-east-1' })), false);
   assert.equal(allowed(roles.launcher.policy, action, '*', {}), false);
   for (const name of ['bake', 'guard', 'fis']) assert.equal(allowed(roles[name].policy, action, '*', ctx()), false, name);
+});
+
+test('the default impersonated identity is the launcher of CI_KIT_PROJECT\'s project when it is set, else of gce.json\'s', () => {
+  const shipped = JSON.parse(readFileSync(new URL('../../pool/config/gce.json', import.meta.url), 'utf8')).project;
+  assert.equal(defaultServiceAccount({}), `ci-kit-launcher@${shipped}.iam.gserviceaccount.com`);
+  assert.equal(defaultServiceAccount({ CI_KIT_PROJECT: 'ssfskim-ci-pool' }), 'ci-kit-launcher@ssfskim-ci-pool.iam.gserviceaccount.com');
 });

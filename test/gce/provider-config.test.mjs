@@ -15,6 +15,29 @@ const account = (id = ACCOUNT) => ({
 const ec2 = (accounts = [account()], extra = {}) => config.parseEc2Config(JSON.stringify({ enabled: true, accounts, ...extra }));
 const gce = (providers) => config.parseGceConfig(JSON.stringify({ ...NEW_CFG, repos: [{ repo: REPO, ...(providers === undefined ? {} : { providers }) }] }));
 
+// The project is the deployment's (gce/deploy.sh sets CI_KIT_PROJECT on what it deploys), so a stack in a new project
+// runs from the same main as the live one; the file's is the default, and the file must still name one.
+test('CI_KIT_PROJECT, when set, is the project the GCE config gives every consumer; unset or empty, the file\'s', () => {
+  const text = JSON.stringify({ ...NEW_CFG, repos: [{ repo: REPO }] });
+  for (const env of [{}, { CI_KIT_PROJECT: '' }]) assert.equal(config.parseGceConfig(text, { env }).project, NEW_CFG.project);
+  const moved = config.parseGceConfig(text, { env: { CI_KIT_PROJECT: 'ssfskim-ci-pool' } });
+  assert.equal(moved.project, 'ssfskim-ci-pool');
+  assert.deepEqual(config.resolveRepoProviders(moved, null)[REPO], [{ provider: 'gce', account: 'ssfskim-ci-pool' }], 'the GCE provider instance');
+  assert.throws(() => config.parseGceConfig(text, { env: { CI_KIT_PROJECT: 'Not,a project' } }), /CI_KIT_PROJECT must be a resource name/);
+  assert.throws(() => config.parseGceConfig(JSON.stringify({ ...NEW_CFG, project: undefined }), { env: { CI_KIT_PROJECT: 'ssfskim-ci-pool' } }), /project must be a resource name/);
+  // What the deployed launcher and bake do: no env given, the process's.
+  const before = process.env.CI_KIT_PROJECT;
+  try {
+    process.env.CI_KIT_PROJECT = 'ssfskim-ci-pool';
+    assert.equal(config.parseGceConfig(text).project, 'ssfskim-ci-pool');
+    delete process.env.CI_KIT_PROJECT;
+    assert.equal(config.parseGceConfig(text).project, NEW_CFG.project);
+  } finally {
+    if (before === undefined) delete process.env.CI_KIT_PROJECT;
+    else process.env.CI_KIT_PROJECT = before;
+  }
+});
+
 // These break when schema validation lets a malformed account reach provider construction, or treats disabled as absent.
 test('EC2 parses accounts independently, preserving placement order, roles and optional credit, with enabled default true', () => {
   const first = account();

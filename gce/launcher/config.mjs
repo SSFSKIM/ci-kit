@@ -70,13 +70,18 @@ function checkRepo(r, i, errors) {
   });
 }
 
-export function parseGceConfig(text) {
+// The returned project is the one this deployment works in: env CI_KIT_PROJECT when set, else the file's. gce/deploy.sh
+// sets it on the launcher and the bake jobs, so a stack in another project runs from the same main as the live one,
+// and a merged edit of the file's project moves no stack deployed with it.
+export function parseGceConfig(text, { env = process.env } = {}) {
   const cfg = parseObject(text, 'gce');
   const errors = [];
   for (const key of Object.keys(cfg)) if (![...COMMON, 'placements'].includes(key)) errors.push(`unknown key "${key}"`);
   if (!Array.isArray(cfg.repos)) errors.push('repos must be a list');
   else cfg.repos.forEach((r, i) => checkRepo(r, i, errors));
   for (const key of ['project', 'image_family', 'network']) if (!name(cfg[key])) errors.push(`${key} must be a resource name`);
+  const project = env.CI_KIT_PROJECT || cfg.project;
+  if (env.CI_KIT_PROJECT && !name(env.CI_KIT_PROJECT)) errors.push('CI_KIT_PROJECT must be a resource name');
   if ('egress' in cfg && !EGRESS.includes(cfg.egress)) errors.push(`egress must be ${EGRESS.map((e) => `"${e}"`).join(' or ')}`);
   if (!Array.isArray(cfg.placements) || cfg.placements.length === 0) errors.push('placements must be a non-empty list');
   else cfg.placements.forEach((p, i) => checkPlacement(p, `placements[${i}]`, errors));
@@ -85,7 +90,7 @@ export function parseGceConfig(text) {
     errors.push('ledger must be {"repo": "OWNER/NAME", "issue_title": "…"}');
   }
   if (errors.length) throw new Error(`ci-kit: gce config: ${errors.join('; ')}`);
-  return { ...cfg, egress: cfg.egress ?? DEFAULT_EGRESS };
+  return { ...cfg, project, egress: cfg.egress ?? DEFAULT_EGRESS };
 }
 
 const EC2_ACCOUNT = ['account', 'enabled', 'region', 'placements', 'disk_gb', 'initialization_mibps', 'security_group', 'report_bucket', 'roles', 'credit'];

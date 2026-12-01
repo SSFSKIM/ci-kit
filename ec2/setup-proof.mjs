@@ -3,15 +3,18 @@
 import { execFile } from 'node:child_process';
 import { promisify, parseArgs } from 'node:util';
 import { readFile } from 'node:fs/promises';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { RunInstancesCommand } from '@aws-sdk/client-ec2';
 import { GetCostAndUsageCommand } from '@aws-sdk/client-cost-explorer';
 import { createAws } from '../lib/aws.mjs';
+import { parseGceConfig } from '../gce/launcher/config.mjs';
 
 const exec = promisify(execFile);
 export const defaultConfig = fileURLToPath(new URL('../pool/config/ec2.json', import.meta.url));
-export const defaultServiceAccount = 'ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com';
+// The launcher's identity in the project a deployment works in: CI_KIT_PROJECT, else gce.json's (parseGceConfig).
+export const defaultServiceAccount = (env = process.env) =>
+  `ci-kit-launcher@${parseGceConfig(readFileSync(new URL('../pool/config/gce.json', import.meta.url), 'utf8'), { env }).project}.iam.gserviceaccount.com`;
 
 export function selectAccount(config, account) {
   if (!Array.isArray(config.accounts)) throw new Error('setup: config must contain accounts');
@@ -23,7 +26,7 @@ export function selectAccount(config, account) {
 export async function readAccount(file = defaultConfig, account) {
   return selectAccount(JSON.parse(await readFile(file, 'utf8')), account);
 }
-export function operatorTokenProvider(serviceAccount = defaultServiceAccount) {
+export function operatorTokenProvider(serviceAccount = defaultServiceAccount()) {
   return async audience => {
     const { stdout } = await exec('gcloud', ['auth', 'print-identity-token', `--impersonate-service-account=${serviceAccount}`, `--audiences=${audience}`, '--include-email'], { timeout: 30_000, maxBuffer: 1024 * 1024 });
     return stdout.trim();
