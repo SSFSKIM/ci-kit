@@ -38,7 +38,7 @@ set -euo pipefail
 die() { echo "deploy: $*" >&2; exit 1; }
 KIT=$(cd "$(dirname "$0")/.." && pwd)
 PROJECT=${CI_KIT_PROJECT:-$(jq -r '.project // empty' "$KIT/pool/config/gce.json")}
-# A project id, as config.mjs checks it: it also goes unquoted into --set-env-vars' comma-separated list.
+# A project id, as config.mjs checks it: it also goes into the env flags' comma-separated lists.
 [[ $PROJECT =~ ^[a-z][a-z0-9-]*$ ]] || die "no project: '$PROJECT' (set CI_KIT_PROJECT, or project in pool/config/gce.json)"
 REGION=us-central1
 SA_NAME=ci-kit-launcher
@@ -164,8 +164,8 @@ network() {
 
 }
 
-# deploy_bake_job JOB [NAME=VALUE]: the job, with CI_KIT_PROJECT and any further env given (one --set-env-vars: it
-# replaces the job's whole environment).
+# deploy_bake_job JOB [NAME=VALUE]: the job, with CI_KIT_PROJECT and any further env given, added to its environment
+# (--update-env-vars), so a redeploy clears no variable set by hand.
 deploy_bake_job() {
   local job=$1 env="CI_KIT_PROJECT=$PROJECT${2:+,$2}"
   # Source deploy includes ec2/, pool/bake/, lib/aws.mjs and package-lock.json's SDK dependencies.
@@ -190,7 +190,7 @@ deploy_bake_job() {
   ' "$KIT/pool/config/gce.json" "$KIT/pool/config/ec2.json") || return
   g run jobs deploy "$job" --source="$KIT" --region="$REGION" --service-account="$SA" \
     --command=launcher --args=node,gce/bake/bake.mjs --labels=ci-kit=bake \
-    --tasks=1 --max-retries=0 --task-timeout="${timeout}m" --cpu=1 --memory=512Mi --set-env-vars="$env"
+    --tasks=1 --max-retries=0 --task-timeout="${timeout}m" --cpu=1 --memory=512Mi --update-env-vars="$env"
   g run jobs add-iam-policy-binding "$job" --region="$REGION" \
     --member="serviceAccount:$SA" --role=roles/run.invoker > /dev/null
 }

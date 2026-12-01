@@ -57,7 +57,7 @@ test('bake-check deploys an additive job with the bake timeout, its invoker and 
   const run = deploy('bake-check', ordinary.state);
   assert.equal(run.status, 0, run.stderr);
   const [job] = verb(run.calls, 'run', 'jobs', 'deploy', 'ci-kit-bake-check');
-  assert.ok(job.includes('--set-env-vars=CI_KIT_PROJECT=ssfskim-ci-kit,CI_KIT_BAKE_IF_STALE=1'));
+  assert.ok(job.includes('--update-env-vars=CI_KIT_PROJECT=ssfskim-ci-kit,CI_KIT_BAKE_IF_STALE=1'));
   assert.ok(job.includes('--args=node,gce/bake/bake.mjs'));
   assert.ok(job.includes('--service-account=ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com'));
   for (const flag of ['--task-timeout=', '--tasks=', '--max-retries=']) {
@@ -330,18 +330,22 @@ test('base: the serial console exclusion is added, or its filter converged, to k
 // Which project a deployment works in is its own (gce/launcher/config.mjs parseGceConfig): a new stack in another
 // project deploys from the same main while the live one runs.
 const SHIPPED_PROJECT = JSON.parse(readFileSync(new URL('../../pool/config/gce.json', import.meta.url), 'utf8')).project;
-const envOf = (call) => call.find((a) => a.startsWith('--set-env-vars='))?.slice('--set-env-vars='.length).split(',');
+// The NAME=VALUE list of a call's --set-env-vars (or --update-env-vars: `how` 'update').
+const envOf = (call, how = 'set') => call.find((a) => a.startsWith(`--${how}-env-vars=`))?.slice(`--${how}-env-vars=`.length).split(',');
 for (const [label, env, project, other] of [
   ['gce.json\'s', {}, SHIPPED_PROJECT, 'ssfskim-ci-pool'],
   ['CI_KIT_PROJECT, over gce.json\'s,', { CI_KIT_PROJECT: 'ssfskim-ci-pool' }, 'ssfskim-ci-pool', SHIPPED_PROJECT],
 ]) {
-  test(`every part works in ${label} project, and the launcher and both bake jobs get it as CI_KIT_PROJECT`, () => {
+  test(`every part works in ${label} project, and the launcher and both bake jobs get it as CI_KIT_PROJECT (added to the bake jobs' env)`, () => {
     const run = deploy([], {}, env);
     assert.equal(run.status, 0, run.stderr);
     assert.deepEqual([...new Set(run.projects)], [project], 'every gcloud call');
     assert.ok(envOf(verb(run.calls, 'run', 'deploy', 'ci-kit-launcher')[0]).includes(`CI_KIT_PROJECT=${project}`));
-    assert.deepEqual(envOf(verb(run.calls, 'run', 'jobs', 'deploy', 'ci-kit-bake')[0]), [`CI_KIT_PROJECT=${project}`]);
-    assert.deepEqual(envOf(verb(run.calls, 'run', 'jobs', 'deploy', 'ci-kit-bake-check')[0]), [`CI_KIT_PROJECT=${project}`, 'CI_KIT_BAKE_IF_STALE=1']);
+    const [bake] = verb(run.calls, 'run', 'jobs', 'deploy', 'ci-kit-bake');
+    const [check] = verb(run.calls, 'run', 'jobs', 'deploy', 'ci-kit-bake-check');
+    assert.deepEqual(envOf(bake, 'update'), [`CI_KIT_PROJECT=${project}`]);
+    assert.deepEqual(envOf(check, 'update'), [`CI_KIT_PROJECT=${project}`, 'CI_KIT_BAKE_IF_STALE=1']);
+    for (const job of [bake, check]) assert.equal(envOf(job), undefined, 'a redeploy clears no variable set by hand');
     assert.ok(envOf(verb(run.calls, 'run', 'deploy', 'ci-kit-webhook')[0]).includes(`CI_KIT_TOPIC=projects/${project}/topics/ci-kit-tick-requests`));
     const accounts = run.calls.flat().filter((a) => a.includes('.iam.gserviceaccount.com'));
     assert.ok(accounts.length > 0 && accounts.every((a) => a.includes(`@${project}.iam.gserviceaccount.com`)), 'the service accounts');

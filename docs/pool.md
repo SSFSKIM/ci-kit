@@ -392,16 +392,17 @@ keeps serving; with none, a delivery is answered 503 and its job waits for the m
 under Webhook) and `https://github.com/settings/apps/ci-kit-runners/permissions` (Subscribe to events: **Workflow
 job**, which the App's Actions permission allows; no installation has to approve it).
 
-Setting it up, in order (Secret Manager writes are the owner's):
+Setting it up, in order (Secret Manager writes are the owner's). `PROJECT` in these commands and in Credentials below
+is the deployment's project: `PROJECT=${CI_KIT_PROJECT:-$(jq -r .project pool/config/gce.json)}`.
 
 1. `gce/deploy.sh base`, which creates `ci-kit-webhook@` (and turns on the Pub/Sub API).
 2. The owner creates the secret, its value generated in the pipe so that it lands in no file and no shell history,
    and lets the receiver read it:
    ```
-   openssl rand -hex 32 | tr -d '\n' | gcloud secrets create ci-kit-webhook-secret --project=ssfskim-ci-kit \
+   openssl rand -hex 32 | tr -d '\n' | gcloud secrets create ci-kit-webhook-secret --project=$PROJECT \
      --replication-policy=automatic --labels=ci-kit=webhook --data-file=-
-   gcloud secrets add-iam-policy-binding ci-kit-webhook-secret --project=ssfskim-ci-kit \
-     --member=serviceAccount:ci-kit-webhook@ssfskim-ci-kit.iam.gserviceaccount.com \
+   gcloud secrets add-iam-policy-binding ci-kit-webhook-secret --project=$PROJECT \
+     --member=serviceAccount:ci-kit-webhook@$PROJECT.iam.gserviceaccount.com \
      --role=roles/secretmanager.secretAccessor
    ```
 3. `gce/deploy.sh launcher webhook`: the launcher with `/request`, then the receiver, the topic and the push
@@ -411,7 +412,7 @@ Setting it up, in order (Secret Manager writes are the owner's):
    secret field as it is) and save; then Permissions & events → Subscribe to events → **Workflow job** → Save.
 
 To rotate the secret: the owner adds a version (`openssl rand -hex 32 | tr -d '\n' | gcloud secrets versions add
-ci-kit-webhook-secret --project=ssfskim-ci-kit --data-file=-`), then `gce/deploy.sh app-hook` at once. Deliveries in
+ci-kit-webhook-secret --project=$PROJECT --data-file=-`), then `gce/deploy.sh app-hook` at once. Deliveries in
 between may fail with 401 (once the receiver's 60 s copy is the new secret), and their jobs wait for the minute tick;
 after `app-hook`, the receiver verifies the new signatures within 10 s (its copy is re-read on a mismatch). To turn the webhook path off: untick **Active** on the
 App's page; the minute tick serves alone, as before M4.
@@ -561,7 +562,7 @@ the label again before it acts.
 **Credentials.**
 - The App key used by the cloud launcher and bakes lives in Secret Manager: `ci-kit-app-id` and `ci-kit-app-key`, labelled
   `ci-kit=app`, with an explicit secret-level accessor grant to
-  `ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com` (project owner/admin access may be inherited). Both
+  `ci-kit-launcher@$PROJECT.iam.gserviceaccount.com` (project owner/admin access may be inherited). Both
   `ci-kit-bake` and `ci-kit-bake-check` use this identity too, including their EC2 stages. Operator tools
   `gce/tools/boot-sample.mjs` and `gce/tools/app-hook.mjs` also read the pair through gcloud credentials.
 - The documented fingerprints distinguish the two App keys (GitHub App settings → Credentials → Key pairs):
@@ -573,13 +574,13 @@ the label again before it acts.
 - **Writing Secret Manager is a human-only step on this machine.** The agent's permission classifier refuses
   secret-store writes, so a rotation goes to the human from the start: generate a new key on the App's Key pairs
   page, then, with the `.pem` in a 0600 file under `mktemp -d`,
-  `gcloud secrets versions add ci-kit-app-key --project=ssfskim-ci-kit --data-file=<file>`, then remove the file.
+  `gcloud secrets versions add ci-kit-app-key --project=$PROJECT --data-file=<file>`, then remove the file.
   The launcher caches the PEM at process startup: restart/redeploy it (for example, `gce/deploy.sh launcher`)
   and verify the new revision serves a successful tick before revoking the old key. New bake/check executions
   read the latest version; let any old-key executions finish before revocation. No image rebuild is needed
   solely for App-key rotation. Rotation itself is the owner's decision, not a prerequisite for retiring a provider.
 - The webhook secret, `ci-kit-webhook-secret` (label `ci-kit=webhook`), has an explicit secret-level accessor
-  grant to `ci-kit-webhook@ssfskim-ci-kit.iam.gserviceaccount.com`; creating and rotating it are the owner's (The webhook,
+  grant to `ci-kit-webhook@$PROJECT.iam.gserviceaccount.com`; creating and rotating it are the owner's (The webhook,
   above).
 - No VM gets a service account or a key. The builder gets a one-hour installation token, narrowed to reading
   the served repositories' contents (`bakeScope` in `pool/bake/manifest.mjs`), in its metadata; the image is made from its disk, never
@@ -911,6 +912,22 @@ every call in it and sets it on the launcher and both bake jobs, where it wins o
 they read, so a stack in another project deploys from the same main as the live one, and a merged edit of
 `gce.json`'s `project` moves no stack deployed with it. `gce/tools/app-hook.mjs` and `ec2/setup-proof.mjs` resolve
 it the same way.
+
+A second stack, in another project, is staged without ticking:
+
+```
+CI_KIT_PROJECT=<project> gce/deploy.sh base network bake bake-check launcher webhook alert
+```
+
+It leaves out `launcher-schedule` and `bake-schedule`: two launchers would poll the same queues, and each inventories
+only its own project's VMs, so both could launch for one job. GitHub delivers to the new receiver only after
+`app-hook`, so its launcher gets no requests either. Its launcher service account is new too,
+`ci-kit-launcher@<project>`: the `ci-kit-ec2-*` roles trust only the old one's numeric id (`ec2/setup-lib.mjs`), and
+`ec2/setup.sh` refuses that drift, so EC2 launches and the bakes' EC2 stages, the hourly bake check's AWS read among
+them, fail in the new stack until the trust names the new identity. Moving that trust is a cutover step. At cutover,
+once the live launcher stops admitting work: the trust, then
+`CI_KIT_PROJECT=<project> gce/deploy.sh launcher-schedule bake-schedule`, then
+`CI_KIT_PROJECT=<project> gce/deploy.sh app-hook`, which points the App's webhook at the new receiver.
 
 Every part is idempotent. `launcher` and `webhook` each end by sending all of their service's traffic to the revision
 just deployed (`update-traffic --to-latest`) and checking that it serves, and fail naming what does if not: a manual
