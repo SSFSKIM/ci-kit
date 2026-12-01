@@ -21,7 +21,7 @@ test('a minimal config gets every default', () => {
   assert.deepEqual(c.gates, [
     {
       name: 'unit', run: 'npm test', lane: 'hosted', image: null, cpus: null, timeout: 30, paths: [], bases: null,
-      on: ['pr', 'ci-ref', 'dispatch'], artifacts: [], setup: true, env: {}, build_cache: null,
+      on: ['pr', 'ci-ref', 'dispatch'], artifacts: [], setup: true, env: {}, build_cache: null, cache: null,
     },
   ]);
 });
@@ -50,13 +50,23 @@ gates:
   assert.deepEqual(c.setup, { node: '24', pnpm: true, install: 'pnpm install --frozen-lockfile', fetch_depth: 0, apt: [], brew: [], cask: [], script: '' });
   assert.deepEqual(c.gates[0], {
     name: 'unit', run: 'npm test', lane: 'pool', image: null, cpus: 8, timeout: 15, paths: ['src/**'], bases: ['main', 'release'],
-    on: ['pr', 'ci-ref'], artifacts: ['test-results/**'], setup: false, env: { FOO: 'bar' }, build_cache: null,
+    on: ['pr', 'ci-ref'], artifacts: ['test-results/**'], setup: false, env: { FOO: 'bar' }, build_cache: null, cache: null,
   });
 });
 
 test('a hosted gate may opt into the build cache', () => {
   const c = parseConfig('version: 1\ngates:\n  - {name: img, run: x, build_cache: gha}\n', pub);
   assert.equal(c.gates[0].build_cache, 'gha');
+});
+
+test('a gate on any lane may keep a directory cache, keyed by a command', () => {
+  for (const lane of ['hosted', 'hosted-macos', 'pool', 'mac']) {
+    const c = parseConfig(`version: 1\ngates:\n  - {name: gpu, run: x, lane: ${lane}, cache: {key: "grep -m1 'model name' /proc/cpuinfo"}}\n`, priv);
+    assert.deepEqual(c.gates[0].cache, { key: "grep -m1 'model name' /proc/cpuinfo" }, lane);
+  }
+  // Beside a build cache, and with setup: false.
+  const both = parseConfig('version: 1\ngates:\n  - {name: img, run: x, setup: false, build_cache: gha, cache: {key: uname -m}}\n', pub);
+  assert.deepEqual([both.gates[0].build_cache, both.gates[0].cache], ['gha', { key: 'uname -m' }]);
 });
 
 test('a pool gate defaults to 4 cpus', () => {
@@ -140,6 +150,17 @@ const rejected = [
   ['a boolean build cache', 'version: 1\ngates:\n  - {name: a, run: x, build_cache: true}\n', /^gate "a": build_cache: must be one of gha$/],
   ['a build cache off the hosted lane', 'version: 1\ngates:\n  - {name: a, run: x, lane: pool, build_cache: gha}\n', /^gate "a": build_cache: only for lane hosted$/],
   ['a build cache in the shared setup', 'version: 1\nsetup: {build_cache: gha}\ngates:\n  - {name: a, run: x}\n', /^setup: unknown key "build_cache"/],
+  ['a cache that is a string', 'version: 1\ngates:\n  - {name: a, run: x, cache: "uname -m"}\n', /^gate "a": cache: must be a mapping with a key command/],
+  ['a cache that is true', 'version: 1\ngates:\n  - {name: a, run: x, cache: true}\n', /^gate "a": cache: must be a mapping/],
+  ['an empty cache', 'version: 1\ngates:\n  - {name: a, run: x, cache:}\n', /^gate "a": cache: must be a mapping/],
+  ['a cache that is a list', 'version: 1\ngates:\n  - {name: a, run: x, cache: [uname]}\n', /^gate "a": cache: must be a mapping/],
+  ['a cache without a key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {}}\n', /^gate "a": cache\.key: required/],
+  ['an empty cache key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {key: ""}}\n', /^gate "a": cache\.key: must be a non-empty string$/],
+  ['a blank cache key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {key: "  "}}\n', /^gate "a": cache\.key: must be a non-empty string$/],
+  ['a numeric cache key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {key: 1}}\n', /^gate "a": cache\.key: must be a non-empty string$/],
+  ['a list as cache key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {key: [uname, -m]}}\n', /^gate "a": cache\.key: must be a non-empty string$/],
+  ['an unknown cache key', 'version: 1\ngates:\n  - {name: a, run: x, cache: {key: uname, path: /tmp/x}}\n', /^gate "a": cache: unknown key "path" \(allowed: key\)$/],
+  ['a cache in the shared setup', 'version: 1\nsetup: {cache: {key: uname}}\ngates:\n  - {name: a, run: x}\n', /^setup: unknown key "cache"/],
   ['an env name the kit sets', 'version: 1\ngates:\n  - {name: a, run: x, env: {CI_KIT_BASE: "y"}}\n', /^gate "a": env: "CI_KIT_BASE" is reserved: the kit sets CI_KIT_\* variables/],
 ];
 

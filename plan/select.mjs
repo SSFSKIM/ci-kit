@@ -32,15 +32,18 @@ const touched = (gate, changedFiles) => gate.paths.length === 0 || changedFiles.
 // A gate with no bases runs on a pull request into any branch; `base` is the PR's base branch name.
 const intoBase = (gate, base) => gate.bases === null || gate.bases.includes(base);
 
-// event: pr | ci-ref | dispatch, or a build cache seed: schedule | push. explicit: a gate list from the dispatch input
+// The gates a seeding run plans: those with a build_cache or a cache, whose entries the default branch holds for every
+// ref to read (docs/adopting.md, "Build cache" and "Directory cache").
+const seeded = (gate) => Boolean(gate.build_cache || gate.cache);
+
+// event: pr | ci-ref | dispatch, or a cache seed: schedule | push. explicit: a gate list from the dispatch input
 // or the trailer, or null. changedFiles: repo-relative paths (ignored for an explicit list, a dispatch and a schedule).
 // base: a pull request's base branch, which a gate's bases filters by (on pr only).
 export function selectGates(config, { event, explicit = null, explicitSource = 'the gate list', changedFiles = [], base = null }) {
-  // The build cache's seeding runs (docs/adopting.md, "Build cache"), which select by build_cache whatever a gate's on.
-  // A schedule seeds every gate with a cache, so that the default branch holds each scope; a push to the default
-  // branch, those whose paths it changed.
-  if (event === 'schedule') return config.gates.filter((g) => g.build_cache);
-  if (event === 'push') return config.gates.filter((g) => g.build_cache && touched(g, changedFiles));
+  // The seeding runs, which select by the caches whatever a gate's on. A schedule seeds every gate with a cache, so
+  // that the default branch holds each entry; a push to the default branch, those whose paths it changed.
+  if (event === 'schedule') return config.gates.filter(seeded);
+  if (event === 'push') return config.gates.filter((g) => seeded(g) && touched(g, changedFiles));
   if (explicit && explicit.length > 0) {
     const known = config.gates.map((g) => g.name);
     const unknown = explicit.filter((n) => !known.includes(n));
@@ -61,6 +64,16 @@ const MAX_TIMEOUT = 360;
 const FALLBACK_IMAGE = 'ubuntu-24.04';
 const fallback = (gate) => ({ ...gate, lane: 'hosted', image: FALLBACK_IMAGE, cpus: null, timeout: Math.min(gate.timeout * 2, MAX_TIMEOUT) });
 
+// A cache gate's job outlasts its timeout by the save's margin (docs/adopting.md, "Directory cache"): the timeout bounds
+// the job's work, counted from its first step, and the run step is cut at what is left of it, so the save after a run
+// cut short still runs. Within GitHub's 360-minute job bound, which leaves such a gate's work 350 at most.
+const SAVE_MINUTES = 10;
+const timeouts = (gate) => {
+  if (!gate.cache) return { timeout: gate.timeout, job_timeout: gate.timeout };
+  const work = Math.min(gate.timeout, MAX_TIMEOUT - SAVE_MINUTES);
+  return { timeout: work, job_timeout: work + SAVE_MINUTES };
+};
+
 // cacheWrite: whether the build_cache gates write the cache as well as read it (plan.mjs decides). It is the package
 // cache's rule too: apt_warm, the declared apt set the warm job downloads, is empty off the default branch, and when no
 // hosted Linux gate applies the shared setup (self-hosted lanes bake their packages into the image).
@@ -74,11 +87,12 @@ export function planOutput(config, selected, { cacheWrite = false, poolFallback 
       name: g.name,
       run: g.run,
       runs_on: RUNS_ON[g.lane](g),
-      timeout: g.timeout,
+      ...timeouts(g),
       setup: g.setup ? { ...config.setup } : { ...NO_SETUP },
       artifacts: g.artifacts,
       env: g.env,
       build_cache: g.build_cache,
+      cache: g.cache,
     })),
     pool: placed.some((g) => g.lane === 'pool'),
     pool_fallback: poolFallback ? selected.filter((g) => g.lane === 'pool').map((g) => g.name) : [],

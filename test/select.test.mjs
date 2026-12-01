@@ -77,12 +77,12 @@ test('planOutput shapes I3: runs_on per lane, setup resolved, pool flag', () => 
   assert.deepEqual(out, {
     gates: [
       {
-        name: 'unit', run: 'npm test', runs_on: ['ubuntu-latest'], timeout: 30,
-        setup: { node: '24', pnpm: false, install: 'npm ci', fetch_depth: 1, apt: [], brew: [], cask: [], script: '' }, artifacts: [], env: {}, build_cache: null,
+        name: 'unit', run: 'npm test', runs_on: ['ubuntu-latest'], timeout: 30, job_timeout: 30,
+        setup: { node: '24', pnpm: false, install: 'npm ci', fetch_depth: 1, apt: [], brew: [], cask: [], script: '' }, artifacts: [], env: {}, build_cache: null, cache: null,
       },
       {
-        name: 'big', run: 'npm run big', runs_on: ['self-hosted', 'ci-kit-pool', 'cpus-8'], timeout: 30,
-        setup: { node: '24', pnpm: false, install: 'npm ci', fetch_depth: 1, apt: [], brew: [], cask: [], script: '' }, artifacts: [], env: {}, build_cache: null,
+        name: 'big', run: 'npm run big', runs_on: ['self-hosted', 'ci-kit-pool', 'cpus-8'], timeout: 30, job_timeout: 30,
+        setup: { node: '24', pnpm: false, install: 'npm ci', fetch_depth: 1, apt: [], brew: [], cask: [], script: '' }, artifacts: [], env: {}, build_cache: null, cache: null,
       },
     ],
     pool: true,
@@ -149,6 +149,54 @@ gates:
   assert.deepEqual(selectGates(config, { event: 'push', changedFiles: ['src/a.js', 'docs/b.md'] }), []);
 });
 
+// The directory cache (docs/adopting.md, "Directory cache"): the key command rides with the gate, and its job outlasts
+// the gate's timeout by the save's 10 minutes, within GitHub's 360-minute job bound.
+test('planOutput carries a gate\'s cache and gives its job the save\'s margin past its timeout', () => {
+  const c = parseConfig(`
+version: 1
+gates:
+  - {name: gpu, run: x, cache: {key: uname -m}}
+  - {name: long, run: x, timeout: 355, cache: {key: uname -m}}
+  - {name: max, run: x, timeout: 360, cache: {key: uname -m}}
+  - {name: bare, run: x, setup: false, timeout: 15, cache: {key: uname -m}}
+  - {name: plain, run: y, timeout: 360}
+`, { isPrivate: false });
+  const out = planOutput(c, c.gates);
+  assert.deepEqual(out.gates.map((g) => [g.name, g.timeout, g.job_timeout, g.cache]), [
+    ['gpu', 30, 40, { key: 'uname -m' }],
+    ['long', 350, 360, { key: 'uname -m' }],
+    ['max', 350, 360, { key: 'uname -m' }],
+    ['bare', 15, 25, { key: 'uname -m' }],
+    ['plain', 360, 360, null],
+  ]);
+});
+
+test('a pool cache gate moved by poolFallback gets the margin past its doubled timeout', () => {
+  const c = parseConfig(`
+version: 1
+gates:
+  - {name: gpu, run: x, lane: pool, timeout: 45, cache: {key: uname -m}}
+  - {name: long, run: x, lane: pool, timeout: 200, cache: {key: uname -m}}
+`, { isPrivate: true });
+  assert.deepEqual(planOutput(c, c.gates).gates.map((g) => [g.timeout, g.job_timeout]), [[45, 55], [200, 210]]);
+  assert.deepEqual(planOutput(c, c.gates, { poolFallback: true }).gates.map((g) => [g.timeout, g.job_timeout]), [[90, 100], [350, 360]]);
+});
+
+test('the seeds select the cache gates as they do the build_cache gates', () => {
+  const c = parseConfig(`
+version: 1
+gates:
+  - {name: gpu, run: x, cache: {key: uname -m}, paths: ["shaders/**"], on: [pr]}
+  - {name: img, run: x, build_cache: gha, paths: ["img/**"]}
+  - {name: any, run: x, cache: {key: uname -m}}
+  - {name: unit, run: y, paths: ["shaders/**"]}
+`, { isPrivate: false });
+  assert.deepEqual(names(selectGates(c, { event: 'schedule' })), ['gpu', 'img', 'any']);
+  assert.deepEqual(names(selectGates(c, { event: 'push', changedFiles: ['shaders/a.wgsl'] })), ['gpu', 'any']);
+  assert.deepEqual(names(selectGates(c, { event: 'push', changedFiles: ['img/Dockerfile'] })), ['img', 'any']);
+  assert.deepEqual(names(selectGates(c, { event: 'push', changedFiles: ['README.md'] })), ['any']);
+});
+
 test('planOutput says whether the build cache is written', () => {
   assert.equal(planOutput(config, [], { cacheWrite: true }).cache_write, true);
   assert.equal(planOutput(config, []).cache_write, false);
@@ -206,7 +254,8 @@ gates:
   ]);
   // Every other field is the gate's own, as a hosted gate's would be.
   for (const [i, g] of on.gates.entries()) {
-    assert.deepEqual({ ...g, runs_on: null, timeout: null }, { ...off.gates[i], runs_on: null, timeout: null });
+    const others = (gate) => ({ ...gate, runs_on: null, timeout: null, job_timeout: null });
+    assert.deepEqual(others(g), others(off.gates[i]));
   }
   assert.equal(on.pool, false);
   assert.deepEqual(on.pool_fallback, ['big', 'long', 'bare']);
