@@ -74,17 +74,28 @@ const timeouts = (gate) => {
   return { timeout: work, job_timeout: work + SAVE_MINUTES };
 };
 
+// A gate's jobs: one, named after the gate (`seed` null). On a seed run, a cache gate with `seeds: N` has N, each on
+// whatever runner GitHub gives it, so that one run seeds the runner classes its key tells apart (docs/adopting.md,
+// "Directory cache"). The first is the gate's own job, which runs as on any seed run and so refreshes its class's
+// entry. The copies, `<gate> (seed k/N)` with `seed` k, keep the gate's name, and with it the gate's cache entry and
+// its place in CI_KIT_GATES; each stops after its restore when that found an entry of its key (gates.yml).
+const withSeeds = (job, n) => [job, ...Array.from({ length: n - 1 }, (_, i) => ({ ...job, job: `${job.name} (seed ${i + 2}/${n})`, seed: i + 2 }))];
+
 // cacheWrite: whether the build_cache gates write the cache as well as read it (plan.mjs decides). It is the package
 // cache's rule too: apt_warm, the declared apt set the warm job downloads, is empty off the default branch, and when no
 // hosted Linux gate applies the shared setup (self-hosted lanes bake their packages into the image).
 // poolFallback: every pool gate runs as a hosted gate; pool_fallback names the selected ones it moved.
-export function planOutput(config, selected, { cacheWrite = false, poolFallback = false } = {}) {
+// seeding: the run is a seed (a schedule, or a push to the default branch), which plans a cache gate's seeds.
+// selected: the selected gates' names, each once whatever its jobs, which the run is told as CI_KIT_GATES.
+export function planOutput(config, selected, { cacheWrite = false, poolFallback = false, seeding = false } = {}) {
   const place = (g) => (poolFallback && g.lane === 'pool' ? fallback(g) : g);
   const placed = selected.map(place);
   const readers = config.gates.map(place).some((g) => g.lane === 'hosted' && g.setup);
   return {
-    gates: placed.map((g) => ({
+    gates: placed.flatMap((g) => withSeeds({
       name: g.name,
+      job: g.name,
+      seed: null,
       run: g.run,
       runs_on: RUNS_ON[g.lane](g),
       ...timeouts(g),
@@ -93,7 +104,8 @@ export function planOutput(config, selected, { cacheWrite = false, poolFallback 
       env: g.env,
       build_cache: g.build_cache,
       cache: g.cache,
-    })),
+    }, seeding && g.cache ? g.cache.seeds : 1)),
+    selected: placed.map((g) => g.name),
     pool: placed.some((g) => g.lane === 'pool'),
     pool_fallback: poolFallback ? selected.filter((g) => g.lane === 'pool').map((g) => g.name) : [],
     note: selected.length === 0 ? 'no gates selected' : '',

@@ -99,7 +99,7 @@ test('a dispatch with no gates input runs every dispatch gate', () => {
 test('an empty selection is a success with a note', () => {
   const r = plan({ CI_KIT_EVENT: 'pr', CI_KIT_BASE: head });
   assert.equal(r.code, 0, r.err);
-  assert.deepEqual(r.json, { gates: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: false, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(r.json, { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: false, apt_cache: '', apt_warm: [] });
 });
 
 test('an unknown trailer gate is a config error: exit 2, ci-kit: on stderr', () => {
@@ -205,7 +205,7 @@ gates:
   assert.deepEqual(all.json.gates.map((g) => g.name), ['img-lib', 'img-docs', 'img-src']);
   // A push that changes nothing a cache gate watches plans nothing: the run is the plan and the verdict.
   const none = plan({ ...env, CI_KIT_BASE: head });
-  assert.deepEqual(none.json, { gates: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: true, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(none.json, { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: true, apt_cache: '', apt_warm: [] });
 });
 
 // head renames src/a.js to lib/a.js: a push touches lib/** and src/**, not docs/**.
@@ -226,15 +226,42 @@ gates:
   const push = plan({ ...env, CI_KIT_EVENT: 'push' });
   assert.equal(push.code, 0, push.err);
   assert.deepEqual(push.json.gates.map((g) => [g.name, g.timeout, g.job_timeout, g.cache]), [
-    ['gpu', 20, 30, { key: "grep -m1 'model name' /proc/cpuinfo" }],
+    ['gpu', 20, 30, { key: "grep -m1 'model name' /proc/cpuinfo", seeds: 1 }],
     ['img', 30, 30, null],
   ]);
   // A pull request plans a cache gate by its paths and on, as any gate.
   assert.deepEqual(plan({ ...env, CI_KIT_EVENT: 'pr', CI_KIT_REF: 'refs/pull/7/merge' }).json.gates.map((g) => g.name), ['gpu', 'img', 'unit']);
 });
 
+// head renames src/a.js to lib/a.js: a push touches lib/**, so it seeds gpu.
+test('a cache gate\'s seeds are its jobs on a schedule and a push to the default branch, and only there', () => {
+  const dir = join(repo, 'seeds-config');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'ci-kit.yml'), `version: 1
+gates:
+  - {name: gpu, run: x, cache: {key: "grep -m1 'model name' /proc/cpuinfo", seeds: 3}, paths: ["lib/**"]}
+  - {name: unit, run: y}
+`);
+  const env = { CI_KIT_CONFIG: 'seeds-config/ci-kit.yml', CI_KIT_REF: 'refs/heads/main', CI_KIT_DEFAULT_BRANCH: 'main' };
+  const jobs = (r) => {
+    assert.equal(r.code, 0, r.err);
+    return r.json.gates.map((g) => g.job);
+  };
+  const seeded = ['gpu', 'gpu (seed 2/3)', 'gpu (seed 3/3)'];
+  assert.deepEqual(jobs(plan({ ...env, CI_KIT_EVENT: 'schedule', CI_KIT_BASE: '', CI_KIT_HEAD: '' })), seeded);
+  assert.deepEqual(jobs(plan({ ...env, CI_KIT_EVENT: 'push' })), seeded);
+  assert.deepEqual(jobs(plan({ ...env, CI_KIT_EVENT: 'push', CI_KIT_BASE: '' })), seeded, 'a push with no base seeds as a schedule does');
+  const push = plan({ ...env, CI_KIT_EVENT: 'push' }).json;
+  assert.deepEqual(push.selected, ['gpu']);
+  // Every other run plans the gate once.
+  assert.deepEqual(jobs(plan({ ...env, CI_KIT_EVENT: 'pr', CI_KIT_REF: 'refs/pull/7/merge' })), ['gpu', 'unit']);
+  assert.deepEqual(jobs(plan({ ...env, CI_KIT_EVENT: 'ci-ref', CI_KIT_REF: 'refs/heads/ci/x-0123abcd-456789' })), ['gpu', 'unit']);
+  assert.deepEqual(jobs(plan({ ...env, CI_KIT_EVENT: 'dispatch', CI_KIT_BASE: '', CI_KIT_GATES: 'gpu' })), ['gpu'], 'a dispatch on the default branch too');
+});
+
 // A consumer with no build_cache or cache, on the events it always sent: the plan is what it was before the caches, with
-// the inert fields they added (a gate's build_cache: null, cache: null and job_timeout its timeout, cache_write: false).
+// the inert fields they added (a gate's build_cache: null, cache: null and job_timeout its timeout, cache_write: false),
+// and the seeds' (a gate's job its name and seed: null, selected the gates' names).
 test('a config without build_cache or cache plans as before on pr, ci-ref and dispatch', () => {
   const dir = join(repo, 'private-config');
   mkdirSync(dir, { recursive: true });
@@ -247,24 +274,24 @@ gates:
 `);
   const env = { CI_KIT_CONFIG: 'private-config/ci-kit.yml', CI_KIT_PRIVATE: 'true', CI_KIT_REF: 'refs/pull/7/merge', CI_KIT_DEFAULT_BRANCH: 'main' };
   const setup = { node: '22', pnpm: true, install: 'pnpm install', fetch_depth: 1, apt: [], brew: [], cask: [], script: '' };
-  const unit = { name: 'unit', run: 'pnpm test', runs_on: ['self-hosted', 'ci-kit-pool', 'cpus-8'], timeout: 30, job_timeout: 30, setup, artifacts: [], env: {}, build_cache: null, cache: null };
+  const unit = { name: 'unit', job: 'unit', seed: null, run: 'pnpm test', runs_on: ['self-hosted', 'ci-kit-pool', 'cpus-8'], timeout: 30, job_timeout: 30, setup, artifacts: [], env: {}, build_cache: null, cache: null };
   const e2e = {
-    name: 'e2e', run: 'pnpm e2e', runs_on: ['self-hosted', 'macOS', 'ARM64', 'ci-kit-mac'], timeout: 30, job_timeout: 30,
+    name: 'e2e', job: 'e2e', seed: null, run: 'pnpm e2e', runs_on: ['self-hosted', 'macOS', 'ARM64', 'ci-kit-mac'], timeout: 30, job_timeout: 30,
     setup: { node: '', pnpm: false, install: '', fetch_depth: 1, apt: [], brew: [], cask: [], script: '' }, artifacts: [], env: { E2E: '1' }, build_cache: null, cache: null,
   };
-  const lint = { name: 'lint', run: 'pnpm lint', runs_on: ['ubuntu-latest'], timeout: 30, job_timeout: 30, setup, artifacts: [], env: {}, build_cache: null, cache: null };
+  const lint = { name: 'lint', job: 'lint', seed: null, run: 'pnpm lint', runs_on: ['ubuntu-latest'], timeout: 30, job_timeout: 30, setup, artifacts: [], env: {}, build_cache: null, cache: null };
   const pr = plan({ ...env, CI_KIT_EVENT: 'pr' });
   assert.equal(pr.code, 0, pr.err);
-  assert.deepEqual(pr.json, { gates: [unit, lint], pool: true, pool_fallback: [], note: '', cache_write: false, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(pr.json, { gates: [unit, lint], selected: ['unit', 'lint'], pool: true, pool_fallback: [], note: '', cache_write: false, apt_cache: '', apt_warm: [] });
   const ref = plan({ ...env, CI_KIT_EVENT: 'ci-ref', CI_KIT_REF: 'refs/heads/ci/x-0123abcd-456789', CI_KIT_HEAD_MESSAGE: 'ci-gate x\n\nCI-Gates: unit, e2e\n' });
-  assert.deepEqual(ref.json, { gates: [unit, e2e], pool: true, pool_fallback: [], note: '', cache_write: false, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(ref.json, { gates: [unit, e2e], selected: ['unit', 'e2e'], pool: true, pool_fallback: [], note: '', cache_write: false, apt_cache: '', apt_warm: [] });
   const all = plan({ ...env, CI_KIT_EVENT: 'dispatch', CI_KIT_BASE: '', CI_KIT_REF: 'refs/heads/main' });
-  assert.deepEqual(all.json, { gates: [unit, e2e, lint], pool: true, pool_fallback: [], note: '', cache_write: true, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(all.json, { gates: [unit, e2e, lint], selected: ['unit', 'e2e', 'lint'], pool: true, pool_fallback: [], note: '', cache_write: true, apt_cache: '', apt_warm: [] });
   // Such a caller never pushes to its default branch; if it did, nothing would run, and no pool box be woken.
   for (const before of [base, '']) {
     const push = plan({ ...env, CI_KIT_EVENT: 'push', CI_KIT_BASE: before, CI_KIT_REF: 'refs/heads/main' });
     assert.equal(push.code, 0, push.err);
-    assert.deepEqual(push.json, { gates: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: true, apt_cache: '', apt_warm: [] });
+    assert.deepEqual(push.json, { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: true, apt_cache: '', apt_warm: [] });
   }
 });
 

@@ -1,7 +1,7 @@
 # The ci-kit reusable workflow (spec §1). Callers use it through the two-file onboarding in docs/adopting.md:
 #   jobs: {ci: {uses: SSFSKIM/ci-kit/.github/workflows/gates.yml@v1, secrets: inherit}}
-# plan reads the caller's .github/ci-kit.yml and selects gates; gate runs one matrix job per selected gate;
-# verdict is the one stable check, green only when every selected gate is.
+# plan reads the caller's .github/ci-kit.yml and selects gates; gate runs one matrix job per selected gate (a seed
+# run's cache gate with seeds: N, N of them); verdict is the one stable check, green only when every gate job is.
 name: gates
 
 on:
@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       gates: ${{ steps.plan.outputs.gates }}
+      selected: ${{ steps.plan.outputs.selected }}
       count: ${{ steps.plan.outputs.count }}
       pool: ${{ steps.plan.outputs.pool }}
       note: ${{ steps.plan.outputs.note }}
@@ -146,6 +147,7 @@ jobs:
           fi
           {
             echo "gates=$(jq -c .gates "$RUNNER_TEMP/plan.json")"
+            echo "selected=$(jq -r '.selected | join(",")' "$RUNNER_TEMP/plan.json")"
             echo "count=$(jq '.gates | length' "$RUNNER_TEMP/plan.json")"
             echo "pool=$(jq .pool "$RUNNER_TEMP/plan.json")"
             echo "note=$(jq -r .note "$RUNNER_TEMP/plan.json")"
@@ -162,7 +164,8 @@ jobs:
         uses: ./.ci-kit/pool-ensure
 
   gate:
-    name: ${{ matrix.gate.name }}
+    # The gate's name, or a seed copy's `<gate> (seed k/N)` (plan/select.mjs).
+    name: ${{ matrix.gate.job }}
     needs: plan
     if: needs.plan.outputs.count != '0'
     strategy:
@@ -363,7 +366,7 @@ jobs:
         env:
           CI_KIT_BASE: ${{ needs.plan.outputs.base }}
           CI_KIT_HEAD: ${{ github.sha }}
-          CI_KIT_GATES: ${{ join(fromJSON(needs.plan.outputs.gates).*.name, ',') }}
+          CI_KIT_GATES: ${{ needs.plan.outputs.selected }}
           CI_KIT_INSTALL: ${{ matrix.gate.setup.install }}
         # Retried once after 30 s, as the setup action retries it (setup/apply.mjs): an install's downloads fail for a
         # minute at a time.
@@ -391,9 +394,10 @@ jobs:
         env:
           CI_KIT_CACHE_KEY: ${{ matrix.gate.cache.key }}
           CI_KIT_GATE: ${{ matrix.gate.name }}
+          CI_KIT_SEED: ${{ matrix.gate.seed }}
           CI_KIT_BASE: ${{ needs.plan.outputs.base }}
           CI_KIT_HEAD: ${{ github.sha }}
-          CI_KIT_GATES: ${{ join(fromJSON(needs.plan.outputs.gates).*.name, ',') }}
+          CI_KIT_GATES: ${{ needs.plan.outputs.selected }}
           CI_KIT_CLOCK: ${{ steps.cache_clock.outputs.start }}
           CI_KIT_TIMEOUT: ${{ matrix.gate.timeout }}
         run: |
@@ -422,11 +426,16 @@ jobs:
           printf 'ci-kit: the cache entry %s, keyed by: %q\n' "$prefix" "$key"
           # The restore's bound: what is left of the gate's timeout, 10 minutes at most and a minute at least, so that a
           # slow cache service takes its time from the run and not from the save's.
+          # And the entry this job saves: an entry's key is taken once, so a seed's copies, which may draw the class the
+          # gate's own job draws, each save under one of their own.
           left=$(( (CI_KIT_CLOCK + CI_KIT_TIMEOUT * 60 - $(date +%s)) / 60 ))
-          echo "restore_minutes=$(( left > 10 ? 10 : left > 1 ? left : 1 ))" >> "$GITHUB_OUTPUT"
-          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          {
+            echo "restore_minutes=$(( left > 10 ? 10 : left > 1 ? left : 1 ))"
+            echo "prefix=$prefix"
+            echo "key=$prefix-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT${CI_KIT_SEED:+-$CI_KIT_SEED}"
+          } >> "$GITHUB_OUTPUT"
 
-      # The newest entry of this key, the ref's own before the default branch's. The exact key is the one this run saves
+      # The newest entry of this key, the ref's own before the default branch's. The exact key is the one this job saves
       # under, which no entry has yet.
       - name: Restore the gate's cache
         id: cache_restore
@@ -436,7 +445,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: .git/ci-kit-cache
-          key: ${{ steps.cache_key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.cache_key.outputs.key }}
           restore-keys: ${{ steps.cache_key.outputs.prefix }}-
 
       # Right before the run, after whatever the cache's steps took: the run's bound, what is left of the gate's timeout
@@ -446,12 +455,19 @@ jobs:
       # emptied. Then what it holds, so that the save after the run is made only when the run changed it: each file's
       # size and path, sorted, hashed. Sizes and not times: a cache that only reads its entries rewrites none of them,
       # while one that adds to them adds files or grows them. GNU find on Linux, BSD find and stat on macOS.
+      # A seed copy (plan/select.mjs) whose restore brought an entry stops here, its run and its save skipped: the class
+      # its runner keys to is seeded already, and the restore, a read, keeps that entry from GitHub's 7-day eviction
+      # without a new one. A seed runs on the default branch, whose runs read that branch's entries alone, so the entry
+      # it matched is the default branch's own, the one every other ref reads. A copy whose key failed, or whose
+      # restore brought nothing or did not finish, runs the gate as the gate's own job does.
       - name: Note the gate's cache and bound its run
         id: cache_ready
         if: matrix.gate.cache
         continue-on-error: true
         env:
           CI_KIT_GATE: ${{ matrix.gate.name }}
+          CI_KIT_JOB: ${{ matrix.gate.job }}
+          CI_KIT_SEED: ${{ matrix.gate.seed }}
           CI_KIT_CLOCK: ${{ steps.cache_clock.outputs.start }}
           CI_KIT_TIMEOUT: ${{ matrix.gate.timeout }}
           CI_KIT_PREFIX: ${{ steps.cache_key.outputs.prefix }}
@@ -464,6 +480,11 @@ jobs:
           [[ -n $CI_KIT_PREFIX ]] || exit 0
           if [[ $CI_KIT_RESTORE != success ]]; then
             echo "::notice::ci-kit: the restore of the cache of $CI_KIT_GATE did not finish; the gate runs without its cache"
+            exit 0
+          fi
+          if [[ -n $CI_KIT_SEED && -n $CI_KIT_RESTORED ]]; then
+            echo "stop=true" >> "$GITHUB_OUTPUT"
+            echo "ci-kit cache of $CI_KIT_JOB: restored $CI_KIT_RESTORED; its key is seeded, so this copy skips the run and the save" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if [[ -z $CI_KIT_RESTORED ]]; then
@@ -488,12 +509,13 @@ jobs:
         # short fails, and the job, not cancelled, goes on to the save. The timeout ends this bash and not what the run
         # started, which could go on writing the cache, so the run is a process group of its own and each process it
         # starts carries a mark in its environment, both recorded for the check to stop. Every other gate's run is as it
-        # was: no bound of its own (0), only its job's.
+        # was: no bound of its own (0), only its job's. A seed copy that found its key seeded runs nothing.
+        if: steps.cache_ready.outputs.stop != 'true'
         timeout-minutes: ${{ steps.cache_ready.outputs.minutes && fromJSON(steps.cache_ready.outputs.minutes) || 0 }}
         env:
           CI_KIT_BASE: ${{ needs.plan.outputs.base }}
           CI_KIT_HEAD: ${{ github.sha }}
-          CI_KIT_GATES: ${{ join(fromJSON(needs.plan.outputs.gates).*.name, ',') }}
+          CI_KIT_GATES: ${{ needs.plan.outputs.selected }}
           CI_KIT_RUN: ${{ matrix.gate.run }}
         run: |
           if [[ -z ${CI_KIT_RUN_RECORD-} ]]; then
@@ -521,7 +543,7 @@ jobs:
           CI_KIT_GATE: ${{ matrix.gate.name }}
           CI_KIT_HELD: ${{ steps.cache_ready.outputs.fingerprint }}
           CI_KIT_RESTORED: ${{ steps.cache_restore.outputs.cache-matched-key }}
-          CI_KIT_SAVE_KEY: ${{ steps.cache_key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+          CI_KIT_SAVE_KEY: ${{ steps.cache_key.outputs.key }}
         run: |
           if [[ -s ${CI_KIT_RUN_RECORD-} ]]; then
             read -r pgid mark < "$CI_KIT_RUN_RECORD"
@@ -573,13 +595,15 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: .git/ci-kit-cache
-          key: ${{ steps.cache_key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.cache_key.outputs.key }}
 
+      # A seed copy's under a name of its own, which no gate's name can be: an artifact's name is unique in its run, and
+      # may not hold the job's `/`.
       - name: Upload artifacts
         if: failure() && join(matrix.gate.artifacts, '') != ''
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.gate.name }}
+          name: ${{ matrix.gate.seed && format('{0} (seed {1})', matrix.gate.name, matrix.gate.seed) || matrix.gate.name }}
           path: ${{ join(matrix.gate.artifacts, fromJSON('"\n"')) }}
           if-no-files-found: ignore
 
@@ -725,4 +749,4 @@ jobs:
           if [ "$PLAN" != success ]; then echo "::error::the plan did not succeed ($PLAN)"; exit 1; fi
           if [ "$COUNT" = 0 ]; then echo "$NOTE"; exit 0; fi
           if [ "$GATES" != success ]; then echo "::error::not every gate passed ($GATES)"; exit 1; fi
-          echo "all $COUNT selected gates passed"
+          echo "all $COUNT gate jobs passed"
