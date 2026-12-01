@@ -16,6 +16,7 @@
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { createGce, accessToken } from '../../lib/gce.mjs';
+import { parseGceConfig } from './config.mjs';
 import { createLauncherGitHub } from './github.mjs';
 import { createGceLedger } from './ledger-store.mjs';
 import { createCreditManager } from './credit.mjs';
@@ -43,7 +44,8 @@ async function fetchText(url) {
 let setup = null;
 let github = null; // the App's client once set up: its budget gates requested ticks
 async function deps(preparation) {
-  const { project, ledger } = JSON.parse(await bundled('gce.json'));
+  // The project resolved as every tick's cfg is (config.mjs: CI_KIT_PROJECT, else gce.json's).
+  const { project, ledger } = parseGceConfig(await bundled('gce.json'));
   const gce = createGce({ project, token: accessToken() });
   const [appId, pem] = await Promise.all([
     preparation.time('secret.appId', () => gce.secret('ci-kit-app-id')),

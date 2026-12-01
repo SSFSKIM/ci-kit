@@ -2,7 +2,8 @@
 // subnetwork with Private Google Access, and a Cloud Router with a Cloud NAT (spec 2026-10-21 M6: job and bake VMs have
 // no external address); what exists is converged and kept, never deleted; an ingress rule on the network still stops
 // it. launcher-schedule: the minute tick and the EC2 guard's trigger. alert: the log-based metrics and the policies
-// that mail the owner, A13's, M6's and the silent EC2 guard's (ci-kit#222).
+// that mail the owner, A13's, M6's and the silent EC2 guard's (ci-kit#222). The project: CI_KIT_PROJECT, else the
+// checkout's gce.json's, in every call and in the env of each service and job that reads gce.json at runtime.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -24,8 +25,9 @@ const NAT_FLAGS = [
   '--enable-logging', '--log-filter=ERRORS_ONLY',
 ];
 
-// Runs `deploy.sh <part>` against `state`: {status, stderr, calls (each an argv), state (after)}.
-function deploy(part, state) {
+// Runs `deploy.sh <part>` (or its parts, a list) against `state`, with `env` over this process's (CI_KIT_PROJECT only
+// from `env`): {status, stdout, stderr, calls (each an argv), projects (each call's --project), state (after)}.
+function deploy(part, state, env = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ci-kit-deploy-'));
   try {
     const gcloud = join(dir, 'gcloud');
@@ -39,9 +41,11 @@ function deploy(part, state) {
     writeFileSync(files.FAKE_GCLOUD_STATE, JSON.stringify({ ...empty, ...state }));
     writeFileSync(files.FAKE_GCLOUD_LOG, '');
     const path = [dir, dirname(process.execPath), process.env.PATH].join(':');
-    const run = spawnSync('bash', [SCRIPT, part], { encoding: 'utf8', env: { ...process.env, ...files, PATH: path }, timeout: 30_000 });
-    const calls = readFileSync(files.FAKE_GCLOUD_LOG, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-    return { status: run.status, stderr: run.stderr, calls, state: JSON.parse(readFileSync(files.FAKE_GCLOUD_STATE, 'utf8')) };
+    const { CI_KIT_PROJECT: _, ...inherited } = process.env;
+    const run = spawnSync('bash', [SCRIPT, ...[part].flat()], { encoding: 'utf8', env: { ...inherited, ...env, ...files, PATH: path }, timeout: 30_000 });
+    const logged = readFileSync(files.FAKE_GCLOUD_LOG, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    return { status: run.status, stdout: run.stdout, stderr: run.stderr, calls: logged.map((l) => l.args), projects: logged.map((l) => l.project),
+      state: JSON.parse(readFileSync(files.FAKE_GCLOUD_STATE, 'utf8')) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -53,7 +57,7 @@ test('bake-check deploys an additive job with the bake timeout, its invoker and 
   const run = deploy('bake-check', ordinary.state);
   assert.equal(run.status, 0, run.stderr);
   const [job] = verb(run.calls, 'run', 'jobs', 'deploy', 'ci-kit-bake-check');
-  assert.ok(job.includes('--set-env-vars=CI_KIT_BAKE_IF_STALE=1'));
+  assert.ok(job.includes('--set-env-vars=CI_KIT_PROJECT=ssfskim-ci-kit,CI_KIT_BAKE_IF_STALE=1'));
   assert.ok(job.includes('--args=node,gce/bake/bake.mjs'));
   assert.ok(job.includes('--service-account=ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com'));
   for (const flag of ['--task-timeout=', '--tasks=', '--max-retries=']) {
@@ -87,8 +91,9 @@ test('a gce.json whose placements are not a list stops the bake deploy before an
     try {
       for (const d of ['gce', 'pool/config', 'bin']) mkdirSync(join(root, d), { recursive: true });
       copyFileSync(SCRIPT, join(root, 'gce/deploy.sh'));
-      writeFileSync(join(root, 'pool/config/gce.json'), `{"placements": ${placements}}`);
+      writeFileSync(join(root, 'pool/config/gce.json'), `{"project": "ssfskim-ci-kit", "placements": ${placements}}`);
       writeFileSync(join(root, 'bin/gcloud'), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n', { mode: 0o755 });
+      writeFileSync(join(root, 'bin/git'), `#!/bin/sh\necho ${'0'.repeat(40)}\n`, { mode: 0o755 }); // the root is no checkout
       writeFileSync(join(root, 'calls'), '');
       const run = spawnSync('bash', [join(root, 'gce/deploy.sh'), 'bake'], { cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CALLS: join(root, 'calls') } });
       assert.notEqual(run.status, 0, placements);
@@ -320,4 +325,57 @@ test('base: the serial console exclusion is added, or its filter converged, to k
   const again = deploy('base', old.state);
   assert.equal(again.status, 0, again.stderr);
   assert.deepEqual(sinkUpdates(again.calls), [], 'a converged exclusion is left alone');
+});
+
+// Which project a deployment works in is its own (gce/launcher/config.mjs parseGceConfig): a new stack in another
+// project deploys from the same main while the live one runs.
+const SHIPPED_PROJECT = JSON.parse(readFileSync(new URL('../../pool/config/gce.json', import.meta.url), 'utf8')).project;
+const envOf = (call) => call.find((a) => a.startsWith('--set-env-vars='))?.slice('--set-env-vars='.length).split(',');
+for (const [label, env, project, other] of [
+  ['gce.json\'s', {}, SHIPPED_PROJECT, 'ssfskim-ci-pool'],
+  ['CI_KIT_PROJECT, over gce.json\'s,', { CI_KIT_PROJECT: 'ssfskim-ci-pool' }, 'ssfskim-ci-pool', SHIPPED_PROJECT],
+]) {
+  test(`every part works in ${label} project, and the launcher and both bake jobs get it as CI_KIT_PROJECT`, () => {
+    const run = deploy([], {}, env);
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual([...new Set(run.projects)], [project], 'every gcloud call');
+    assert.ok(envOf(verb(run.calls, 'run', 'deploy', 'ci-kit-launcher')[0]).includes(`CI_KIT_PROJECT=${project}`));
+    assert.deepEqual(envOf(verb(run.calls, 'run', 'jobs', 'deploy', 'ci-kit-bake')[0]), [`CI_KIT_PROJECT=${project}`]);
+    assert.deepEqual(envOf(verb(run.calls, 'run', 'jobs', 'deploy', 'ci-kit-bake-check')[0]), [`CI_KIT_PROJECT=${project}`, 'CI_KIT_BAKE_IF_STALE=1']);
+    assert.ok(envOf(verb(run.calls, 'run', 'deploy', 'ci-kit-webhook')[0]).includes(`CI_KIT_TOPIC=projects/${project}/topics/ci-kit-tick-requests`));
+    const accounts = run.calls.flat().filter((a) => a.includes('.iam.gserviceaccount.com'));
+    assert.ok(accounts.length > 0 && accounts.every((a) => a.includes(`@${project}.iam.gserviceaccount.com`)), 'the service accounts');
+    assert.ok(verb(run.calls, 'scheduler', 'jobs').some((c) => c.includes(`--uri=https://run.googleapis.com/v2/projects/${project}/locations/us-central1/jobs/ci-kit-bake:run`)));
+    assert.ok(run.state.policies.some((p) => p.documentation.content.includes(`--project=${project}`)), 'the alerts\' instructions');
+    assert.doesNotMatch(JSON.stringify([run.calls, run.state]), new RegExp(other), 'nothing names the other project');
+  });
+}
+
+test('without CI_KIT_PROJECT the project is read from the checkout\'s gce.json; one that is not a project id stops the deploy before any call', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ci-kit-deploy-project-'));
+  try {
+    for (const d of ['gce', 'pool/config', 'bin']) mkdirSync(join(root, d), { recursive: true });
+    copyFileSync(SCRIPT, join(root, 'gce/deploy.sh'));
+    writeFileSync(join(root, 'bin/gcloud'), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n', { mode: 0o755 });
+    writeFileSync(join(root, 'bin/git'), `#!/bin/sh\necho ${'0'.repeat(40)}\n`, { mode: 0o755 }); // the root is no checkout
+    const { CI_KIT_PROJECT: _, ...inherited } = process.env;
+    const run = (gce, extra = {}) => {
+      writeFileSync(join(root, 'pool/config/gce.json'), JSON.stringify(gce));
+      writeFileSync(join(root, 'calls'), '');
+      const out = spawnSync('bash', [join(root, 'gce/deploy.sh'), 'bake-schedule'], { cwd: root, encoding: 'utf8', env: { ...inherited, ...extra, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CALLS: join(root, 'calls') } });
+      return { ...out, calls: readFileSync(join(root, 'calls'), 'utf8') };
+    };
+    const file = run({ project: 'from-the-checkout' });
+    assert.equal(file.status, 0, file.stderr);
+    assert.match(file.calls, /--project=from-the-checkout .*projects\/from-the-checkout\/locations/s);
+    assert.doesNotMatch(file.calls, /ssfskim-ci-kit/);
+    for (const [gce, extra] of [[{}, {}], [{ project: 'ok-project' }, { CI_KIT_PROJECT: 'two,vars' }], [{ project: 'Not A Project' }, {}]]) {
+      const bad = run(gce, extra);
+      assert.equal(bad.status, 1, JSON.stringify([gce, extra]));
+      assert.match(bad.stderr, /deploy: no project/);
+      assert.equal(bad.calls, '', 'no gcloud call');
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

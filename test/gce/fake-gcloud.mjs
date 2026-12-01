@@ -1,7 +1,7 @@
 // A fake gcloud for gce/deploy.sh's network and alert parts: the calls those parts make, answered from a JSON state file
-// ($FAKE_GCLOUD_STATE) that their create and update calls change, each call appended to $FAKE_GCLOUD_LOG as a JSON array
-// of its arguments (without the global --project and --quiet). A call it does not know exits 3, so a test sees any
-// call the script starts to make.
+// ($FAKE_GCLOUD_STATE) that their create and update calls change, each call appended to $FAKE_GCLOUD_LOG as a JSON line
+// {project, args}: its global --project (null without one) and its other arguments (without --quiet). A call it does not
+// know exits 3, so a test sees any call the script starts to make.
 // state: {exclusions: [{name, filter}] (the _Default sink's), network: bool, subnets: [{name, region, range, pga}], routers: [region], nats: [region], firewall: [line],
 //   metrics: [{name, description, filter}], channel: name or null, policies: [the policy files' JSON],
 //   metricPending?: n (the next n policy creates are refused as Monitoring refuses a metric it does not see yet),
@@ -11,7 +11,8 @@
 import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 
 const args = process.argv.slice(2).filter((a) => !a.startsWith('--project=') && a !== '--quiet');
-appendFileSync(process.env.FAKE_GCLOUD_LOG, `${JSON.stringify(args)}\n`);
+const project = process.argv.slice(2).find((a) => a.startsWith('--project='))?.slice('--project='.length) ?? null;
+appendFileSync(process.env.FAKE_GCLOUD_LOG, `${JSON.stringify({ project, args })}\n`);
 const state = JSON.parse(readFileSync(process.env.FAKE_GCLOUD_STATE, 'utf8'));
 // Applies a create or update to the state and saves it: exit 0.
 function change(apply) {

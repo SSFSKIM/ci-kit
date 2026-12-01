@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createGitHub, ghToken } from '../lib/github.mjs';
+import { parseGceConfig } from './launcher/config.mjs';
 import { rowsOf } from './launcher/ledger.mjs';
 
 const ms = (s) => (s ? Date.parse(s) : NaN);
@@ -174,7 +175,7 @@ async function main(argv) {
   const opts = parseArgs(argv);
   const to = opts.until ? Date.parse(opts.until) : Date.now();
   const from = opts.since ? Date.parse(opts.since) : to - 24 * 3600_000;
-  const cfg = JSON.parse(readFileSync(new URL('../pool/config/gce.json', import.meta.url), 'utf8'));
+  const cfg = parseGceConfig(readFileSync(new URL('../pool/config/gce.json', import.meta.url), 'utf8'));
   const token = ghToken();
   if (!token) throw new Error('gh is not authenticated (gh auth login)');
   const [ticks, all] = await Promise.all([readTicks(cfg.project, from, to), readRows(createGitHub(token), cfg.ledger, from)]);

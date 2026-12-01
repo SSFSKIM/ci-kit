@@ -3,7 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
-import { setAppHook } from '../../gce/tools/app-hook.mjs';
+import { readFileSync } from 'node:fs';
+import { setAppHook, secretsProject } from '../../gce/tools/app-hook.mjs';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const PEM = privateKey.export({ type: 'pkcs1', format: 'pem' });
@@ -45,4 +46,10 @@ test('a refused PATCH throws with its status and never the secret', async () => 
     setAppHook({ url: 'https://example.com/hook', secret: SECRET, appId: '1', pem: PEM, fetchImpl: g.fetchImpl, log: () => {} }),
     (err) => /401/.test(err.message) && !err.message.includes(SECRET),
   );
+});
+
+test('the secrets are read from CI_KIT_PROJECT\'s project when it is set, else from gce.json\'s', () => {
+  const shipped = JSON.parse(readFileSync(new URL('../../pool/config/gce.json', import.meta.url), 'utf8')).project;
+  assert.equal(secretsProject({}), shipped);
+  assert.equal(secretsProject({ CI_KIT_PROJECT: 'ssfskim-ci-pool' }), 'ssfskim-ci-pool');
 });

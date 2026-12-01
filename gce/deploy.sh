@@ -1,6 +1,9 @@
 #!/bin/bash
-# Deploys the GCE backend's control plane (spec §3a, I12) into ssfskim-ci-kit, idempotently, from the MacBook with
-# gcloud's default account. No GCP credential exists anywhere else.
+# Deploys the GCE backend's control plane (spec §3a, I12) into one GCP project, idempotently, from the MacBook with
+# gcloud's default account. No GCP credential exists anywhere else. The project is CI_KIT_PROJECT, else the project of
+# this checkout's pool/config/gce.json. Every service and job deployed gets it as env CI_KIT_PROJECT, which wins at
+# runtime over the gce.json they read (gce/launcher/config.mjs), so which project a stack works in is its deployment's:
+# a stack in another project runs from the same main as the live one.
 #   gce/deploy.sh [base] [network] [bake] [bake-check] [bake-schedule] [launcher] [launcher-schedule] [webhook] [alert] [app-hook]
 #                  (no argument: all of them but app-hook, in that order)
 #   base               the APIs, the service account ci-kit-launcher and its compute role on the project, the receiver's
@@ -32,16 +35,18 @@
 # (ci-kit-webhook-secret, readable by ci-kit-webhook only) are created by hand: docs/pool.md, GCE. Deploy from a clean
 # checkout of a commit on GitHub: the services record it as CI_KIT_COMMIT.
 set -euo pipefail
-PROJECT=ssfskim-ci-kit
+die() { echo "deploy: $*" >&2; exit 1; }
+KIT=$(cd "$(dirname "$0")/.." && pwd)
+PROJECT=${CI_KIT_PROJECT:-$(jq -r '.project // empty' "$KIT/pool/config/gce.json")}
+# A project id, as config.mjs checks it: it also goes unquoted into --set-env-vars' comma-separated list.
+[[ $PROJECT =~ ^[a-z][a-z0-9-]*$ ]] || die "no project: '$PROJECT' (set CI_KIT_PROJECT, or project in pool/config/gce.json)"
 REGION=us-central1
 SA_NAME=ci-kit-launcher
 SA="$SA_NAME@$PROJECT.iam.gserviceaccount.com"
-KIT=$(cd "$(dirname "$0")/.." && pwd)
 WEBHOOK_SA_NAME=ci-kit-webhook
 WEBHOOK_SA="$WEBHOOK_SA_NAME@$PROJECT.iam.gserviceaccount.com"
 
 g() { gcloud --project="$PROJECT" --quiet "$@"; }
-die() { echo "deploy: $*" >&2; exit 1; }
 
 base() {
   g services enable compute.googleapis.com secretmanager.googleapis.com run.googleapis.com \
@@ -159,9 +164,10 @@ network() {
 
 }
 
+# deploy_bake_job JOB [NAME=VALUE]: the job, with CI_KIT_PROJECT and any further env given (one --set-env-vars: it
+# replaces the job's whole environment).
 deploy_bake_job() {
-  local job=$1
-  shift
+  local job=$1 env="CI_KIT_PROJECT=$PROJECT${2:+,$2}"
   # Source deploy includes ec2/, pool/bake/, lib/aws.mjs and package-lock.json's SDK dependencies.
   # Roles come only from pool/config/ec2.json; there are no AWS keys or duplicate role env maps.
   # GCE's envelope follows gce.json's placements: the builder (30 min), a smoke of up to 15 in each placement in turn,
@@ -184,7 +190,7 @@ deploy_bake_job() {
   ' "$KIT/pool/config/gce.json" "$KIT/pool/config/ec2.json") || return
   g run jobs deploy "$job" --source="$KIT" --region="$REGION" --service-account="$SA" \
     --command=launcher --args=node,gce/bake/bake.mjs --labels=ci-kit=bake \
-    --tasks=1 --max-retries=0 --task-timeout="${timeout}m" --cpu=1 --memory=512Mi "$@"
+    --tasks=1 --max-retries=0 --task-timeout="${timeout}m" --cpu=1 --memory=512Mi --set-env-vars="$env"
   g run jobs add-iam-policy-binding "$job" --region="$REGION" \
     --member="serviceAccount:$SA" --role=roles/run.invoker > /dev/null
 }
@@ -195,7 +201,7 @@ bake() {
 }
 
 bake_check() {
-  deploy_bake_job ci-kit-bake-check --set-env-vars=CI_KIT_BAKE_IF_STALE=1
+  deploy_bake_job ci-kit-bake-check CI_KIT_BAKE_IF_STALE=1
   # The check lists both jobs as the bake's identity, not as an operator. Existing bake is not redeployed.
   local job
   for job in ci-kit-bake ci-kit-bake-check; do
@@ -253,7 +259,7 @@ launcher() {
   # request, scheduled or pushed, is answered when the tick that serves it has ended, so a request is open, and the
   # CPU allocated, for every tick's whole run.
   g run deploy "$LAUNCHER" --source="$KIT" --region="$REGION" --service-account="$SA" \
-    --command=launcher --args=node,gce/launcher/server.mjs --set-env-vars="CI_KIT_COMMIT=$COMMIT" --labels=ci-kit=launcher \
+    --command=launcher --args=node,gce/launcher/server.mjs --set-env-vars="CI_KIT_COMMIT=$COMMIT,CI_KIT_PROJECT=$PROJECT" --labels=ci-kit=launcher \
     --no-allow-unauthenticated --ingress=internal --min-instances=0 --max-instances=1 --concurrency=80 \
     --cpu-throttling --timeout=300 --cpu=1 --memory=512Mi
   # Cloud Scheduler calls it as the service account, and so does Pub/Sub's push (webhook); nothing else may.
@@ -346,7 +352,7 @@ app_hook() {
   local hook
   hook=$(g run services describe "$WEBHOOK" --region="$REGION" --format='value(status.url)')
   [ -n "$hook" ] || die "the receiver is not deployed (gce/deploy.sh webhook)"
-  node "$KIT/gce/tools/app-hook.mjs" "$hook"
+  CI_KIT_PROJECT=$PROJECT node "$KIT/gce/tools/app-hook.mjs" "$hook"
 }
 
 # Failures that mail the owner, each a log-based metric and an alert policy on it. Metrics, channels and policies take
@@ -373,23 +379,23 @@ alert() {
   alert_on_log ci-kit-launcher-tick-failed cloud_scheduler_job 2 'ci-kit launcher ticks failing' \
     'ci-kit: failed executions of the Scheduler job ci-kit-launcher-tick (spec 3a)' \
     'resource.type="cloud_scheduler_job" AND resource.labels.job_id="ci-kit-launcher-tick" AND severity>=ERROR' \
-    "Cloud Scheduler's ci-kit-launcher-tick failed 3 times in 10 minutes: the GCE launcher (Cloud Run ci-kit-launcher in ssfskim-ci-kit) is not reconciling. Stopped pool VMs cost their disks until it is back. Read its logs: gcloud run services logs read ci-kit-launcher --region=us-central1 --project=ssfskim-ci-kit. docs/pool.md, GCE."
+    "Cloud Scheduler's ci-kit-launcher-tick failed 3 times in 10 minutes: the GCE launcher (Cloud Run ci-kit-launcher in $PROJECT) is not reconciling. Stopped pool VMs cost their disks until it is back. Read its logs: gcloud run services logs read ci-kit-launcher --region=us-central1 --project=$PROJECT. docs/pool.md, GCE."
   alert_on_log ci-kit-runner-never-online cloud_run_revision 0 'ci-kit pool VM runners never online' \
     'ci-kit: pool VMs RUNNING for over 3 min whose runner never came online (spec 2026-10-21 M6)' \
     'resource.type="cloud_run_revision" AND resource.labels.service_name="ci-kit-launcher" AND severity>=ERROR AND jsonPayload.event="runner-never-online"' \
-    "A pool VM has been RUNNING for over 3 minutes and its runner never came online: it booted but cannot reach GitHub, and its job waits for another VM. The usual cause is egress: GitHub unreachable from the VM's external address (or, under gce.json egress \"nat\", its region's Cloud NAT ci-kit-nat missing, misconfigured or out of ports). The launcher's ERROR entries name the VM, zone and region: gcloud logging read 'jsonPayload.event=\"runner-never-online\"' --project=ssfskim-ci-kit --freshness=1h. Then gce/deploy.sh network. docs/pool.md, GCE, The network."
+    "A pool VM has been RUNNING for over 3 minutes and its runner never came online: it booted but cannot reach GitHub, and its job waits for another VM. The usual cause is egress: GitHub unreachable from the VM's external address (or, under gce.json egress \"nat\", its region's Cloud NAT ci-kit-nat missing, misconfigured or out of ports). The launcher's ERROR entries name the VM, zone and region: gcloud logging read 'jsonPayload.event=\"runner-never-online\"' --project=$PROJECT --freshness=1h. Then gce/deploy.sh network. docs/pool.md, GCE, The network."
   alert_on_log ci-kit-nat-dropped nat_gateway 0 'ci-kit NAT dropping connections' \
     "ci-kit: connections ci-kit-nat dropped (spec 2026-10-21 M6)" \
     'resource.type="nat_gateway" AND resource.labels.gateway_name="ci-kit-nat" AND jsonPayload.allocation_status="DROPPED"' \
-    "A pool Cloud NAT (ci-kit-nat) dropped connections in the last 10 minutes: a VM ran out of NAT ports, or the NAT could not allocate an address. Jobs may fail to reach GitHub, apt or npm. Read the drops: gcloud logging read 'resource.type=\"nat_gateway\" AND jsonPayload.allocation_status=\"DROPPED\"' --project=ssfskim-ci-kit --freshness=1h, and the NAT's dropped_sent_packets_count by reason in Cloud Monitoring. The port settings are in gce/deploy.sh network. docs/pool.md, GCE, The network."
+    "A pool Cloud NAT (ci-kit-nat) dropped connections in the last 10 minutes: a VM ran out of NAT ports, or the NAT could not allocate an address. Jobs may fail to reach GitHub, apt or npm. Read the drops: gcloud logging read 'resource.type=\"nat_gateway\" AND jsonPayload.allocation_status=\"DROPPED\"' --project=$PROJECT --freshness=1h, and the NAT's dropped_sent_packets_count by reason in Cloud Monitoring. The port settings are in gce/deploy.sh network. docs/pool.md, GCE, The network."
   alert_on_log ci-kit-pool-guard-silent cloud_run_revision 0 'ci-kit EC2 guard silent' \
     'ci-kit: no successful pool-guard run in the last hour (ci-kit#222)' \
     'resource.type="cloud_run_revision" AND resource.labels.service_name="ci-kit-launcher" AND severity>=ERROR AND jsonPayload.event="pool-guard-silent"' \
-    "No run of the independent EC2 guard (.github/workflows/pool-guard.yml in SSFSKIM/ci-kit) has succeeded in the last hour, so EC2 instances, volumes and snapshots past their ci-kit-deadline are not being reaped. The launcher dispatches it every 15 minutes (Cloud Scheduler ci-kit-pool-guard → /guard). Its runs: gh run list --repo SSFSKIM/ci-kit --workflow pool-guard.yml --limit 5. A failed dispatch is logged as jsonPayload.event=\"pool-guard-dispatch-failed\": gcloud logging read 'jsonPayload.event=\"pool-guard-dispatch-failed\"' --project=ssfskim-ci-kit --freshness=2h. Run it by hand meanwhile: gh workflow run pool-guard.yml --repo SSFSKIM/ci-kit --ref main. docs/pool.md, Independent EC2 guard."
+    "No run of the independent EC2 guard (.github/workflows/pool-guard.yml in SSFSKIM/ci-kit) has succeeded in the last hour, so EC2 instances, volumes and snapshots past their ci-kit-deadline are not being reaped. The launcher dispatches it every 15 minutes (Cloud Scheduler ci-kit-pool-guard → /guard). Its runs: gh run list --repo SSFSKIM/ci-kit --workflow pool-guard.yml --limit 5. A failed dispatch is logged as jsonPayload.event=\"pool-guard-dispatch-failed\": gcloud logging read 'jsonPayload.event=\"pool-guard-dispatch-failed\"' --project=$PROJECT --freshness=2h. Run it by hand meanwhile: gh workflow run pool-guard.yml --repo SSFSKIM/ci-kit --ref main. docs/pool.md, Independent EC2 guard."
   alert_on_log ci-kit-pool-guard-trigger-failed cloud_scheduler_job 1 'ci-kit EC2 guard trigger failing' \
     'ci-kit: failed executions of the Scheduler job ci-kit-pool-guard (ci-kit#222)' \
     'resource.type="cloud_scheduler_job" AND resource.labels.job_id="ci-kit-pool-guard" AND severity>=ERROR' \
-    "Cloud Scheduler's ci-kit-pool-guard failed at least twice in an hour: the launcher's /guard could not dispatch the independent EC2 guard (.github/workflows/pool-guard.yml in SSFSKIM/ci-kit) or read its runs, or did not answer. The guard then runs only on GitHub's own schedule, every few hours. The launcher's ERROR entries say which: gcloud logging read 'jsonPayload.event=~\"^pool-guard-\"' --project=ssfskim-ci-kit --freshness=2h. A 403 or 404 on the dispatch is the App's installation on SSFSKIM/ci-kit missing actions: write (node gce/tools/app-access.mjs SSFSKIM/ci-kit); a 404 from the route itself is a launcher deployed before /guard (gce/deploy.sh launcher). Run the guard by hand meanwhile: gh workflow run pool-guard.yml --repo SSFSKIM/ci-kit --ref main. docs/pool.md, Independent EC2 guard." \
+    "Cloud Scheduler's ci-kit-pool-guard failed at least twice in an hour: the launcher's /guard could not dispatch the independent EC2 guard (.github/workflows/pool-guard.yml in SSFSKIM/ci-kit) or read its runs, or did not answer. The guard then runs only on GitHub's own schedule, every few hours. The launcher's ERROR entries say which: gcloud logging read 'jsonPayload.event=~\"^pool-guard-\"' --project=$PROJECT --freshness=2h. A 403 or 404 on the dispatch is the App's installation on SSFSKIM/ci-kit missing actions: write (node gce/tools/app-access.mjs SSFSKIM/ci-kit); a 404 from the route itself is a launcher deployed before /guard (gce/deploy.sh launcher). Run the guard by hand meanwhile: gh workflow run pool-guard.yml --repo SSFSKIM/ci-kit --ref main. docs/pool.md, Independent EC2 guard." \
     3600
   echo "deploy: alert ok (ticks failing, runners never online, NAT drops, EC2 guard silent or its trigger failing; mailed to $email)"
 }

@@ -906,6 +906,12 @@ gce/deploy.sh alert                 # log-based metrics and alert policies maile
 gce/deploy.sh app-hook              # not in "every part": the App's webhook URL and secret (The webhook, above)
 ```
 
+`CI_KIT_PROJECT` selects the project a deployment works in; the default is `gce.json`'s `project`. `deploy.sh` runs
+every call in it and sets it on the launcher and both bake jobs, where it wins over the `project` of the `gce.json`
+they read, so a stack in another project deploys from the same main as the live one, and a merged edit of
+`gce.json`'s `project` moves no stack deployed with it. `gce/tools/app-hook.mjs` and `ec2/setup-proof.mjs` resolve
+it the same way.
+
 Every part is idempotent. `launcher` and `webhook` each end by sending all of their service's traffic to the revision
 just deployed (`update-traffic --to-latest`) and checking that it serves, and fail naming what does if not: a manual
 rollback (`gcloud run services update-traffic <service> --to-revisions=<old>=100`) pins traffic by name, and
