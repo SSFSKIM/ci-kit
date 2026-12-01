@@ -97,6 +97,7 @@ gates:                      # non-empty, unless setup declares packages or a scr
     setup: true             # optional; false skips the shared setup
     env: {FOO: bar}         # optional; string values (quote numbers); CI_KIT_* names are the kit's
     build_cache: gha        # optional; hosted only; the GitHub Actions cache for this gate's docker builds
+    cache: {key: uname -m}  # optional; a directory kept across runs ($CI_KIT_CACHE_DIR), keyed by the command's output
 ```
 
 ### The CI environment declaration
@@ -284,15 +285,15 @@ Hosted jobs in a private repository are billed minutes.
      are config errors, naming the gate and `paths[<i>]`, rather than patterns that might silently select nothing.
      List alternatives as separate patterns instead.
    - `bases` lists branch names, exact (no globs). On a PR, a gate with `bases` runs only when the PR's base branch
-     is one of them, and is otherwise left out as a `paths` miss is. A `ci/**` push, a dispatch and the build cache's
-     seeds are not filtered by it. It suits a costly gate (a `hosted-macos` one, whose runners the account shares)
+     is one of them, and is otherwise left out as a `paths` miss is. A `ci/**` push, a dispatch and the caches' seeds
+     are not filtered by it. It suits a costly gate (a `hosted-macos` one, whose runners the account shares)
      that is required only of pull requests into the default branch. A PR retargeted to another base keeps the plan
      of its last run unless the run is started again: a caller using `bases` lists `edited` among its pull request
      types (`pull_request: {types: [opened, synchronize, reopened, edited]}`), which also re-runs the gates when the
      PR's title or description is edited.
-3. **The build cache's seeds.** For a caller that adds them (see [Build cache](#build-cache)), a `schedule` plans every
-   gate with `build_cache`, whatever its `paths` and `on`, and a push to the default branch the ones whose `paths` it
-   changed (all of them when the branch has no earlier tip to diff against). Neither plans any other gate.
+3. **The caches' seeds.** For a caller that adds them (see [Build cache](#build-cache)), a `schedule` plans every
+   gate with `build_cache` or `cache`, whatever its `paths` and `on`, and a push to the default branch the ones whose
+   `paths` it changed (all of them when the branch has no earlier tip to diff against). Neither plans any other gate.
 4. **An empty selection is a success.** `ci / verdict` is green with "no gates selected".
 
 ### Gate jobs
@@ -437,6 +438,61 @@ repository's schedule after 60 days without activity in it.
   rebuild holds as many copies until the old ones age out. Gates that share a scope can leave the writing to one of
   them: the others read it, and their seeds upload nothing.
 
+#### Directory cache
+
+`cache: {key: <command>}` gives a gate a directory that persists across its runs through the GitHub Actions cache: a
+shader cache, a compiler cache, anything small its command fills on one run and reads on the next. After `install`,
+the gate's job runs the key command with bash, restores the newest entry of what it printed into an empty directory of
+the kit's own, and hands `run` that directory as `CI_KIT_CACHE_DIR`. After the run, it saves the directory as a new
+entry when the run changed it. Any lane may have one: each reaches the cache service. For example, arachne's GPU
+parity gate, which draws on lavapipe, Mesa's software Vulkan driver:
+
+```yaml
+  - name: gpu-parity
+    run: |
+      export MESA_SHADER_CACHE_DIR="$CI_KIT_CACHE_DIR"
+      npm run test:gpu
+    timeout: 20
+    cache:
+      key: grep -m1 'model name' /proc/cpuinfo
+```
+
+lavapipe compiles each shader to native code for the CPU it runs on, and keeps what it compiled in
+`MESA_SHADER_CACHE_DIR`. On a hosted runner's AMD EPYC 7763 (Mesa 26.0.8), a cold directory took the first draw
+1562.8 s and the whole measurement 2009 s; the same directory reused, 1.2 s and 334 s. It held 6.4 MB.
+
+- **The key.** What the command prints, hashed, names the entry with the gate, the runner's OS and its architecture
+  (`ci-kit-dir-v1-<gate>-<os>-<arch>-<hash>`). Put in it what makes an entry useless somewhere else: lavapipe's code
+  is the CPU's, so the key is the CPU model, and each CPU class GitHub's runners come in has an entry of its own.
+  What the cache tells apart itself needs no key: Mesa's entry names include its build, so after a Mesa update its
+  lookups miss and the run fills the directory again. A key command that fails or prints nothing leaves the gate
+  without its cache for that run, with a notice, and never fails it; `CI_KIT_CACHE_DIR` still names an empty
+  directory. The key command runs as `run` does, in the gate's `env`; `install` runs before it and does not see
+  `CI_KIT_CACHE_DIR`.
+- **The restore.** The newest entry of the key, the run's own ref's before the default branch's.
+- **The save.** After the run, passed or failed, though not in a cancelled job (a newer push to the pull request).
+  Only when the run changed the directory's files, their paths or sizes: a run that only reads the cache saves
+  nothing, while one that adds to it adds files or grows them. Each save is a new entry
+  (`<prefix>-<run id>-<attempt>`); the older ones, no longer read, are dropped after 7 days. A directory over 1 GiB
+  is not saved, with a notice: a repository's caches share 10 GB, the package cache's among them. A failed save is a
+  warning. A line in the job's summary says what was restored and what came of the save.
+- **The timeout.** A run that runs out of time must still save what it compiled, or the next run starts as cold and
+  runs out the same way. GitHub cancels a job that reaches its own bound, and a cancelled job saves nothing; a step
+  that reaches its own bound fails, and the job goes on. So a cache gate's `timeout` still bounds its work counted
+  from the job's first step, as every gate's does, but through the run step's bound: what is left of the timeout when
+  the run starts, in whole minutes, a minute at least. The job's bound is 10 minutes longer, for the save, and within
+  GitHub's 360 minutes a cache gate's `timeout` is held to 350. A run cut short fails the gate and uploads its
+  `artifacts`, and the next run restores what it saved.
+- **Ref scoping and the seeds.** GitHub scopes an entry to the ref that wrote it: a run reads its own ref's entries
+  and the default branch's (a pull request's run its base branch's too), never a sibling's. Unlike the build cache,
+  every run saves what it changed, into its own ref: a small directory is cheap to save, and a pull request's later
+  runs, a re-run of a run that ran out of time among them, start from what its earlier ones compiled. A `ci-gate`
+  call pushes a ref of its own, so what it saves serves only a re-run of that run. What every ref reads is the
+  default branch's, so a cache gate joins the build cache's seeds: with the default branch in the caller's `push` and
+  a schedule ([Build cache](#build-cache) has the lines), a schedule plans every `cache` gate and a push to the
+  default branch the ones whose `paths` it changed. A seed fills the entry of its own runner's key (its CPU class, in
+  the example); the others fill as runs land on them.
+
 #### Package cache
 
 On GitHub's Linux runners the Ubuntu mirror sometimes serves about 100 kB/s, and a large `apt` set then holds the setup
@@ -486,8 +542,8 @@ seeds:
     - cron: '47 6 * * 1'
 ```
 
-A push to the default branch plans only `build_cache` gates (often none), so a merge costs a plan job, the lookup
-(about 15 s) and the verdict, and a merge that changes the `apt` list saves the new set right away. The schedule
+A push to the default branch plans only `build_cache` and `cache` gates (often none), so a merge costs a plan job, the
+lookup (about 15 s) and the verdict, and a merge that changes the `apt` list saves the new set right away. The schedule
 saves a new image's set within the week even without a merge.
 
 - **The key.** `ci-kit-apt-1-<ImageOS>-<arch>-<set>-<ImageVersion>`, `<set>` a hash of the sorted `apt` names. The

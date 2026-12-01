@@ -24,8 +24,8 @@ function changedFiles(base, head) {
   return out.split('\0').filter(Boolean);
 }
 
-// The events a gate's `on` names, and the build cache's seeding runs, which select by build_cache: a schedule, and a
-// push to the default branch.
+// The events a gate's `on` names, and the caches' seeding runs, which select the gates with a build_cache or a cache: a
+// schedule, and a push to the default branch.
 const PLANNED = [...EVENTS, 'schedule', 'push'];
 
 function plan(env) {
@@ -34,7 +34,7 @@ function plan(env) {
     throw new ConfigError([`CI_KIT_EVENT must be pr, ci-ref, dispatch, schedule or push, not "${event ?? ''}"`]);
   }
   // A push with no base (gates.yml leaves it empty for a new branch or a force push) has no change to select by: it
-  // seeds every build_cache gate, as a schedule does.
+  // seeds every gate with a build_cache or a cache, as a schedule does.
   if (event === 'push' && !env.CI_KIT_BASE) event = 'schedule';
   const configPath = env.CI_KIT_CONFIG || '.github/ci-kit.yml';
 

@@ -32,7 +32,8 @@ const PACKAGE_RE = {
 export const hasDeclaration = (setup) => Boolean(setup.script || setup.apt?.length || setup.brew?.length || setup.cask?.length);
 // actions/checkout's depth when setup does not say: the tested commit alone.
 export const DEFAULT_FETCH_DEPTH = 1;
-const GATE_KEYS = ['name', 'run', 'lane', 'image', 'cpus', 'timeout', 'paths', 'bases', 'on', 'artifacts', 'setup', 'env', 'build_cache'];
+const GATE_KEYS = ['name', 'run', 'lane', 'image', 'cpus', 'timeout', 'paths', 'bases', 'on', 'artifacts', 'setup', 'env', 'build_cache', 'cache'];
+const CACHE_KEYS = ['key'];
 const NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
 // What cannot be in a branch name (git check-ref-format's main rules), so that a glob copied from paths: is refused
 // rather than matching no branch: whitespace, control characters, ~ ^ : ? * [ \, "..", "@{", "//", a leading or
@@ -194,6 +195,19 @@ function readGate(raw, index, seen, isPrivate, errors) {
     else buildCache = raw.build_cache;
   }
 
+  // A directory kept across runs in the Actions cache, under an entry the key command's output names (docs/adopting.md,
+  // "Directory cache"). Every lane: each reaches the cache service.
+  let cache = null;
+  if (raw.cache !== undefined) {
+    if (!isMapping(raw.cache)) err('cache: must be a mapping with a key command (cache: {key: "<command>"})');
+    else {
+      unknownKeys(raw.cache, CACHE_KEYS, `${label}cache: `, errors);
+      if (raw.cache.key === undefined) err('cache.key: required, a shell command whose output names the cache entry');
+      else if (typeof raw.cache.key !== 'string' || raw.cache.key.trim() === '') err('cache.key: must be a non-empty string');
+      else cache = { key: raw.cache.key };
+    }
+  }
+
   const env = {};
   if (raw.env !== undefined) {
     if (!isMapping(raw.env)) err('env: must be a mapping of names to strings');
@@ -207,7 +221,7 @@ function readGate(raw, index, seen, isPrivate, errors) {
     }
   }
 
-  return { name: raw.name, run: raw.run, lane, image, cpus, timeout, paths, bases, on, artifacts, setup, env, build_cache: buildCache };
+  return { name: raw.name, run: raw.run, lane, image, cpus, timeout, paths, bases, on, artifacts, setup, env, build_cache: buildCache, cache };
 }
 
 // `isPrivate` is the repo's visibility (the event payload's repository.private): pool and mac lanes are private-only.
