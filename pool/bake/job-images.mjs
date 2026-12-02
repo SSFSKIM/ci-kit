@@ -8,18 +8,40 @@ import { CACHE, CACHE_ENV, IMAGE } from '../agent/docker.mjs';
 import { METADATA_BLOCK } from '../vm/run.mjs';
 import { repoSlug, jobImage } from './manifest.mjs';
 import { retainSmokeSource } from './smoke-source.mjs';
+import { bakeSeeds } from './seeds.mjs';
 
 const KIT = '/opt/ci-kit', SOURCES = '/var/lib/ci-kit/setup-sources';
 const NODE = '/home/runner/externals/node24/bin/node';
-async function command(bin, args, { env = {}, capture = false } = {}) {
+async function command(bin, args, { env = {}, capture = false, timeout } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { env: { ...process.env, ...env }, stdio: ['ignore', capture ? 'pipe' : 'inherit', 'inherit'] });
+    const child = spawn(bin, args, { env: { ...process.env, ...env }, stdio: ['ignore', capture ? 'pipe' : 'inherit', 'inherit'], timeout });
     let output = '';
     child.stdout?.on('data', chunk => { output += chunk; });
     child.on('error', reject);
-    child.on('close', code => code === 0 ? resolve(output.trim()) : reject(new Error(`${bin} exited ${code}`)));
+    child.on('close', (code, signal) => code === 0 ? resolve(output.trim()) : reject(new Error(`${bin} exited ${code ?? signal}`)));
   });
 }
+
+// The builder's token (pool/bake/github.mjs): one owner's token as a string, several owners' as a JSON map. Returns
+// the credential for a repository's owner.
+export function builderCredentials(token) {
+  let tokens = null;
+  if (token.startsWith('{')) {
+    try { tokens = JSON.parse(token); }
+    catch { throw new Error('invalid builder GitHub token map'); } // SyntaxError can quote credentials.
+  }
+  return (repo) => {
+    const credential = tokens ? tokens[repo.split('/')[0].toLowerCase()] : token;
+    if (typeof credential !== 'string' || !credential) throw new Error(`missing builder token for ${repo}`);
+    return credential;
+  };
+}
+
+// A credential reaches git through the fetch's environment alone, never its command line or the clone's config.
+export const fetchEnv = (credential) => ({
+  GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+  GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${credential}`).toString('base64')}`,
+});
 
 async function blockMetadata(exec) {
   for (const [bin, rules] of [
@@ -52,11 +74,7 @@ async function workCopy(repo, { sources, cache, exec }) {
 }
 
 export async function bakeJobImages({ manifest, token, kit = KIT, cache = CACHE, sources = SOURCES, exec = command, log = console.log }) {
-  let tokens = null;
-  if (token.startsWith('{')) {
-    try { tokens = JSON.parse(token); }
-    catch { throw new Error('invalid builder GitHub token map'); } // SyntaxError can quote credentials.
-  }
+  const credentialFor = builderCredentials(token);
   // This precedes every clone, even when there are no declarations yet.
   await blockMetadata(exec);
   await mkdir(sources, { recursive: true });
@@ -67,14 +85,10 @@ export async function bakeJobImages({ manifest, token, kit = KIT, cache = CACHE,
     // Results handed over by another provider are evidence, never this builder's results.
     delete entry.apply; delete entry.warm;
     try {
-      const credential = tokens ? tokens[repo.split('/')[0].toLowerCase()] : token;
-      if (typeof credential !== 'string' || !credential) throw new Error(`missing builder token for ${repo}`);
+      const credential = credentialFor(repo);
       await exec('git', ['init', '--quiet', source]);
       await exec('git', ['-C', source, 'remote', 'add', 'origin', `https://github.com/${repo}.git`]);
-      await exec('git', ['-C', source, 'fetch', '--quiet', '--depth', '1', 'origin', entry.revision], { env: {
-        GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
-        GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${credential}`).toString('base64')}`,
-      } });
+      await exec('git', ['-C', source, 'fetch', '--quiet', '--depth', '1', 'origin', entry.revision], { env: fetchEnv(credential) });
       await exec('git', ['-C', source, 'checkout', '--quiet', '--detach', 'FETCH_HEAD']);
       // Apply and warm keep the full clone; only pristine declaration inputs survive on the VM image.
       root = await workCopy(repo, { sources, cache, exec });
@@ -140,6 +154,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (!token) throw new Error('missing builder GitHub token');
     delete process.env.CI_KIT_GH_TOKEN;
     await bakeJobImages({ manifest, token });
+    // A seed is a cache warmed for the jobs, best effort like the install's: its result travels in `warm`, which
+    // every orchestrator reads as a result rather than a resolved input.
+    const credentialFor = builderCredentials(token);
+    const seeds = await bakeSeeds({ manifest, auth: repo => fetchEnv(credentialFor(repo)), exec: command });
+    for (const [repo, seed] of Object.entries(seeds)) manifest.repos[repo].warm.seed = seed;
     await writeFile(path, `${JSON.stringify(manifest, null, 2)}\n`);
   } catch (error) { console.error(`ci-kit bake: ${error.message}`); process.exitCode = 1; }
 }

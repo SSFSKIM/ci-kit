@@ -27,6 +27,11 @@ export const GIT_ENV = { GIT_HTTP_LOW_SPEED_LIMIT: '1000', GIT_HTTP_LOW_SPEED_TI
 
 export const workDir = (name) => `${CACHE}/work/${name}`;
 
+// Each repository's history as the bake left it, `<repoSlug>.git` (pool/bake/seeds.mjs), outside the cache mount: a job
+// container is given its own repository's seed alone, read-only at SEED_MOUNT, and can read no other's.
+export const SEEDS = '/var/lib/ci-kit/seeds';
+export const SEED_MOUNT = '/var/lib/ci-kit/seed.git';
+
 // The cache mount and tool paths, git's stall bound, the JIT config by name, and the job-started hook.
 export const jobEnvironmentArgs = () => [
   '--shm-size', '2g',

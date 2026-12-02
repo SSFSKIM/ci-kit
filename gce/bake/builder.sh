@@ -3,8 +3,9 @@
 # VM's disk into the pool runner image with the job unit installed, reports ci-kit/bake=ok or failed:<step> as a guest
 # attribute, and powers off in every case. gce/bake/bake.mjs fills the kit commit, images the disk only on `ok`, and
 # smoke-boots the image before anything uses it.
-# It writes no credential. The one-hour GitHub token in this VM's metadata (MAWS contents, read) is fetched only into
-# the cache warming's environment, and nothing here echoes it.
+# It writes no credential. The one-hour GitHub token in this VM's metadata (the served repositories' contents, read) is
+# fetched only into the environment of the repository fetches (pool/bake/job-images.mjs, seeds.mjs), and nothing here
+# echoes it.
 set -euo pipefail
 KIT_SHA=__KIT_SHA__
 CACHE=/var/lib/ci-kit/cache

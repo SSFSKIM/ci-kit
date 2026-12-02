@@ -62,6 +62,8 @@ for (const [scenario, repo, present, smoke, expected, label = repo] of [
         }
         if (args[0] === 'run') {
           assert.equal(args.at(-1), expected);
+          // Only a job's own repository's seed is mounted, and never into a smoke container.
+          assert.equal(args.includes(`/seeds/${repo}.git:/var/lib/ci-kit/seed.git:ro`), Boolean(repo && !smoke));
           assert.equal(options.env.CI_KIT_JIT, 'secret-jit');
           assert.ok(!args.includes('secret-jit'));
           return { stdout: 'container-id\n' };
@@ -71,8 +73,10 @@ for (const [scenario, repo, present, smoke, expected, label = repo] of [
       },
       runDocker: async args => { calls.push(['attach', args]); return { code: 0, out: 'output' }; },
       watch: (name, options) => { calls.push(['watch', name, options.log]); return async () => calls.push(['unwatch', name]); },
+      seedFor: async (r) => { calls.push(['seed', r]); return r ? `/seeds/${r}.git` : null; },
     });
     assert.deepEqual(result, { code: 7, out: 'output' });
+    assert.equal(calls.some(c => c[0] === 'seed'), !smoke);
     const runIndex = calls.findIndex(c => c[0] === 'docker' && c[1][0] === 'run');
     const logIndex = calls.findIndex(c => c[0] === 'log' && c[1].startsWith(`job image ${expected}`));
     assert.ok(logIndex >= 0 && logIndex < runIndex);
