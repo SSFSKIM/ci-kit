@@ -64,7 +64,8 @@ if (name === 'dpkg-query') { out = state.dpkg ?? ''; code = state.queryCode ?? 0
 // files f0, f1... when set), each state.size bytes, state.uris in their place when set, and a failed request for
 // state.unknown, a name the lists do not know. With state.mirrors (a mirror list, written to apt-mirrors.txt) the files'
 // URIs go through that list, as on a hosted image, but for state.direct's, from a repository of their own. The nth --download-only fetches state.download[n] of the files left
-// and exits 124 as its timeout would (state.downloadCode in its place; state.downloadSignal kills it instead, as timeout's
+// and exits 124 as its timeout would (state.downloadCode, or the nth of state.downloadCodes, in its place;
+// state.downloadSignal kills it instead, as timeout's
 // KILL would), or all of them ('all', the default) and exits
 // 0; --print-uris names only the files not fetched. An update exits state.updateCode.
 if (name === 'apt-get') {
@@ -82,7 +83,7 @@ if (name === 'apt-get') {
     const take = plan === 'all' ? left.length : Math.min(plan, left.length);
     fs.appendFileSync(fetchedPath, left.slice(0, take).map((n) => n + '\\n').join(''));
     if (take < left.length && state.downloadSignal) process.kill(process.pid, state.downloadSignal);
-    code = take === left.length ? 0 : state.downloadCode ?? 124;
+    code = take === left.length ? 0 : state.downloadCodes?.[tries - 1] ?? state.downloadCode ?? 124;
   } else if (args[0] === 'update') { code = state.updateCode ?? 0; err = code ? 'E: update failed' : ''; }
   else if (args[0] === 'install') { err = state.aptError ?? ''; code = err ? 1 : 0; }
 }
@@ -707,9 +708,14 @@ test('a job\'s download through a mirror list that finishes within its budget sw
   assert.match(failed.stdout, /apt's download from slow\.example failed \(100\); the install asks for what is left/);
   assert.ok(aptInstall(failing));
   assert.deepEqual(listWrites(failing), []);
+  // One that fails after a switch leaves the install the list as it was, not the mirror that failed it.
+  const switched = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 3, size: 1e6, download: [1, 1], downloadCodes: [124, 100] });
+  successful(switched.run({}, HOSTED));
+  assert.deepEqual(downloads(switched).map((c) => mirrorOrder(c.mirrors)[0]), ['slow.example', 'second.example']);
+  assert.equal(aptInstall(switched).mirrors, MIRRORS);
 });
 
-test('a download past its budget puts the next mirror first and finishes from it, and the list is put back after the install', (t) => {
+test('a download past its budget puts the next mirror first and finishes from it, and the list is put back before the install', (t) => {
   // 200 MB: 100 s at 2 MB/s. The slow mirror fetches 2 of 10 files; the next try has the 160 MB left, 80 s. The cut is
   // timeout's exit 124, or its KILL when the download outlived the grace (timeout and sudo die of it too).
   for (const downloadSignal of [undefined, 'SIGKILL']) {
@@ -721,7 +727,7 @@ test('a download past its budget puts the next mirror first and finishes from it
     assert.deepEqual(tries.map((c) => c.args[3]), ['100', '80']);
     // The slow mirror goes behind the one not yet tried, which apt asks next for a file the first fails.
     assert.deepEqual(tries.map((c) => mirrorOrder(c.mirrors)), [['slow.example', 'second.example', 'third.example'], ['second.example', 'third.example', 'slow.example']]);
-    assert.deepEqual(mirrorOrder(aptInstall(f).mirrors), ['second.example', 'third.example', 'slow.example']);
+    assert.equal(aptInstall(f).mirrors, MIRRORS, 'put back when the download ends, before the install');
     assert.match(r.stdout, /::warning::ci-kit setup: apt's download from slow\.example is slow: in 100 s it finished 40\.0 MB, and 2 of 10 files \(40\.0 of 200\.0 MB\) are done; second\.example is put first in \S+apt-mirrors\.txt and the download goes on \(switch 1 of 2\)/);
     assert.match(r.stdout, /apt's download finished from second\.example/);
     assert.equal(listWrites(f).length, 2, 'one switch, one restore');
@@ -729,7 +735,7 @@ test('a download past its budget puts the next mirror first and finishes from it
   }
 });
 
-test('a download slow from every mirror tried leaves the rest to the install with the list as it was, put back even when the install fails', (t) => {
+test('a download slow from every mirror tried leaves the rest to the install with the list as it was', (t) => {
   // Each try's first mirror fetches 1, 3 and 2 of the files left; f4, from a repository of its own, is credited to none.
   for (const aptError of ['', 'E: Unable to fetch some archives']) {
     const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [1, 3, 2], direct: ['f4'], aptError });

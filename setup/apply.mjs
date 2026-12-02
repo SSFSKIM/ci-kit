@@ -355,8 +355,9 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
       };
       // A job's download, moved on from a slow mirror (APT_BUDGET_MIN_S), on a GitHub-hosted runner only. Only the order
       // of the mirrors the machine's own list names changes, and the list is changed in place, since apt names its index
-      // files after the sources' mirror+file URI and not after the mirrors in it. It is put back after the install
-      // (restoreList), but a job cancelled before then cannot put it back, so this runs only where the machine goes with
+      // files after the sources' mirror+file URI and not after the mirrors in it. It is put back when the download ends
+      // (restoreList), so the install finds either every file downloaded or the list as the machine had it, as it would
+      // without this step. A job cancelled before then cannot put it back, so this runs only where the machine goes with
       // the job: a self-hosted machine keeps its list as its owner wrote it, and a bake has the time, and its image must
       // keep its list. Whatever the download leaves unfinished, the install fetches.
       let restoreList;
@@ -434,20 +435,18 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
             continue;
           }
           // Every try spent. What each finished does not say which mirror is fastest (one can finish a file another had
-          // nearly fetched), so the install takes the rest from the list as the machine had it, as it would have without
-          // this step.
-          const restored = await place(original).then(() => { changed = false; return true; }, () => false);
-          annotation('warning', `ci-kit setup: ${slow}. Every mirror tried was slow, so the install downloads the other ${rest.length} files (${megabytes(bytesOf(rest))} MB) with no bound, from ${shown} ${restored ? 'as it was' : 'as last switched (it could not be put back yet)'}`);
+          // nearly fetched), so the install takes the rest from the list as it was.
+          annotation('warning', `ci-kit setup: ${slow}. Every mirror tried was slow, so the install downloads the other ${rest.length} files (${megabytes(bytesOf(rest))} MB) with no bound, from ${shown} as it was`);
           return;
         }
       }
 
-      try {
-        // Wherever an update ran: the query after it decides, since the update can change what is downloaded and from where.
-        if (mode === 'job' && env.RUNNER_ENVIRONMENT === 'github-hosted' && (probe.code !== 0 || aptDownloads(probe.stdout).length)) await downloadAcrossMirrors();
-        // Set it after sudo, whose normal environment filtering drops DEBIAN_FRONTEND.
-        await run(sudo, ['-n', 'env', 'DEBIAN_FRONTEND=noninteractive', aptGet, 'install', ...acquire, '-y', '--no-install-recommends', ...missing], `apt install ${missing.join(', ')}`, true);
-      } finally { await restoreList?.(); }
+      // Wherever an update ran: the query after it decides, since the update can change what is downloaded and from where.
+      if (mode === 'job' && env.RUNNER_ENVIRONMENT === 'github-hosted' && (probe.code !== 0 || aptDownloads(probe.stdout).length)) {
+        try { await downloadAcrossMirrors(); } finally { await restoreList?.(); }
+      }
+      // Set it after sudo, whose normal environment filtering drops DEBIAN_FRONTEND.
+      await run(sudo, ['-n', 'env', 'DEBIAN_FRONTEND=noninteractive', aptGet, 'install', ...acquire, '-y', '--no-install-recommends', ...missing], `apt install ${missing.join(', ')}`, true);
       installed.push(...missing.map((name) => `apt:${name}`));
     }
   }

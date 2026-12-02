@@ -119,7 +119,7 @@ before it installs, since a mirror can be slow while still sending, which apt's 
 mirror has the time the download takes at 2 MB/s (at least 60 s), past which the list's next mirror is put first and
 the download goes on from the files already finished, for up to three of the list's mirrors; after the last, the list
 is put back as it was and the install fetches the rest with no bound. Each switch is a warning naming the mirror and
-how far the download got, and the list is put back after the install. A bake and a self-hosted machine
+how far the download got, and the list is put back when the download ends, before the install. A bake and a self-hosted machine
 download with the install as before: a list changed by a job cancelled mid-switch would outlast the job there.
 Then it runs the script with bash from the repository root, with `CI=true` and `CI_KIT_SETUP_MODE=job` (or
 `bake` in an image build). The script runs **every time**, even on a matching image. Make it idempotent and fast
