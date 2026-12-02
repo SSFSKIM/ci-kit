@@ -533,14 +533,16 @@ for an event served, and the job failed because its runner was lost: GitHub neve
 gone outright, as MAWS run 44468141412's), or the runner cancelled a step inside GCE's 30 s notice before its record
 of the preemption (the usual GCE preemption in production: the guest's shutdown stops the runner, and the job ends
 seconds before the record, as MAWS runs 44605433018's and 44635029958's did), or the job ended at or after that
-record, or a step failed inside the notice, none was cancelled, and the job's log carries the runner's own
-`##[error]The runner has received a shutdown signal.` line (the second shape production showed, on 2026-12-02: the
-shutdown failed a checkout about 12 s before the record and the job ended a second later, the runner cancelling
-nothing). Its steps alone read like a red, so only then does the launcher read the job's log (one REST call); a
-read that fails transiently leaves the rerun owed, and a log GitHub refuses (gone: 404 or 410) reruns nothing (`not a
-lost runner (its log unread)`). A job with a step that failed on its own first is a red,
-not a loss, even when the preemption cut a later step (an upload) short: a failure before the notice, or inside it
-before the record when nothing shows the runner was stopped (inside the notice the shutdown itself can fail a step). It
+record, or its log shows the runner was stopped (the second shape production showed, on 2026-12-02: the shutdown
+failed a checkout about 12 s before the record and the job ended a second later, the runner cancelling nothing). The
+launcher reads a job's log (one REST call) only when its steps leave the answer to it: its one failed step failed
+inside the notice, no step ran after it but the runner's own `Complete job`, and none was cancelled. It then counts the
+job lost when the log carries the runner's own `##[error]The runner has received a shutdown signal.` line. A read that
+fails transiently leaves the rerun owed; a log GitHub refuses (404 or 410: gone) reruns nothing (`not a lost runner
+(its log unread)`). A job with a step that failed on its own first is a red, not a loss, even when the preemption cut
+a later step (an upload) short, whatever its log says: a failure before the notice, a failure inside it with nothing
+cancelled and another step failed or succeeded after it, or one inside it before the record when nothing shows the
+runner was stopped (inside the notice the shutdown itself can fail a step). It
 reruns the job (POST `actions/jobs/<id>/rerun`, which also reruns the jobs that need it), or the run's failed jobs
 when several of its jobs were lost (`rerun fired`); otherwise it reruns nothing (`rerun dropped`, with the reason in
 the row's JSON). Since a fired rerun moves the run to its next attempt, no attempt is rerun twice, and an attempt

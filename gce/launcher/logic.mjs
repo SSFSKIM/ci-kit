@@ -451,8 +451,11 @@ export function newestReadyImage(images, family) {
 //   it and their jobs ended 11 and 10 s before it);
 // - a step that failed inside the notice with none cancelled, and the runner's shutdown-signal line in the job's log
 //   (the second shape seen in production, two VMs preempted together on 2026-12-02: the shutdown failed one job's
-//   checkout about 12 s before the record and the job ended a second later, its runner cancelling nothing). Its steps
-//   read the same as a red inside the notice; only the log tells the two apart;
+//   checkout about 12 s before the record and the job ended a second later, its runner cancelling nothing, every later
+//   step skipped but its own closing "Complete job"). Its steps read the same as a red inside the notice; only the log
+//   tells the two apart, and only when that failure could be the shutdown's: the job's one failed step, the last that
+//   ran. A failure with another step failed or succeeded after it is a red the shutdown may have followed (an always()
+//   upload it cut short), whatever the log says;
 // - the job's end at or after the record (a guest's shutdown failing the running step as the VM went: sandbox run
 //   38927837115).
 // A step that failed on its own first is a real red, whatever the preemption cut short afterwards (an artifact
@@ -469,9 +472,16 @@ export function lostRunner(job, preemptedAt) {
   const failed = ended('failure');
   const stopped = ended('cancelled').some((at) => at >= notice);
   if (failed.some((at) => at < notice)) return false;
-  if (!stopped && failed.some((at) => at < preemptedAt)) return null;
+  if (!stopped && failed.some((at) => at < preemptedAt)) return interrupted(steps) ? null : false;
   if (stopped || steps.some((step) => step.conclusion == null)) return true;
   return job.completed_at != null && Date.parse(job.completed_at) >= preemptedAt;
+}
+
+// Whether a job's steps end the way a shutdown cuts them: one failed step, and none after it run (succeeded or failed)
+// but the runner's own closing step, which reports success even then.
+function interrupted(steps) {
+  const failed = steps.flatMap((step, i) => (step.conclusion === 'failure' ? [i] : []));
+  return failed.length === 1 && steps.slice(failed[0] + 1).every((step) => !['success', 'failure'].includes(step.conclusion) || step.name === 'Complete job');
 }
 
 // Whether a job's log carries the runner's own line on a shutdown signal (`<time> ##[error]The runner has received a

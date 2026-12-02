@@ -1039,8 +1039,9 @@ export class Launcher {
   }
 
   // Why a failed job's end was not its runner's loss (logic.mjs lostRunner), or null when it was. Its log is read only
-  // when only the log can tell. A read that fails transiently throws, leaving the rerun owed for the next read; one
-  // GitHub answers with a refusal (a 404 or 410: no log to read) proves nothing, so the job is not rerun.
+  // when only the log can tell. A read that fails transiently (no answer, a 5xx, a 408, a 429 or the rate limit)
+  // throws, leaving the rerun owed for the next read; one GitHub refuses (a 404 or 410: no log to read) proves nothing,
+  // so the job is not rerun.
   async notLost(repo, job, preemptedAt, go) {
     const lost = lostRunner(job, preemptedAt);
     if (lost !== null) return lost ? null : 'not a lost runner';
@@ -1049,7 +1050,7 @@ export class Launcher {
     try {
       log = await this.gh.jobLog(repo, job.id);
     } catch (err) {
-      if (!err.status || err.status >= 500 || isRateLimited(err)) throw err;
+      if (!err.status || err.status >= 500 || [408, 429].includes(err.status) || isRateLimited(err)) throw err;
       this.log(`rerun: the log of ${job.name} (${job.id}) in ${repo} is unread: ${err.message}`);
       return 'not a lost runner (its log unread)';
     }
