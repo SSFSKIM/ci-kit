@@ -734,6 +734,39 @@ test('review 6: the job a runner held is found when its run began long before th
   assert.deepEqual(idName(only(rows(w)).job), { id: job.id, name: 'ci / late' });
 });
 
+// The created-since listing can come back empty for runs that exist (GitHub's Actions incident of 2026-12-02, as the
+// status-filtered ones did); the newest page of all runs covers it, so the row still gets the job its runner held.
+test('the job a runner held is found on the newest page of all runs when the created-since listing misses its run', async () => {
+  const { w, launcher } = setup();
+  w.github.runsCreatedSince = async () => [];
+  const job = w.sim.queue(SBX, L(4), { name: 'ci / unlisted' });
+  await launcher.tick();
+  const [name] = vms(w);
+  w.sim.boot(SBX, name);
+  w.sim.take(SBX, name, job);
+  w.sim.finish(SBX, name, job); // never seen running: only the lookup can name it
+  w.advance(MIN);
+  await launcher.tick();
+  w.advance(MIN);
+  await launcher.tick();
+  assert.deepEqual(idName(only(rows(w)).job), { id: job.id, name: 'ci / unlisted' });
+});
+
+test('the newest page of all runs is not read when the created-since listing holds the runner\'s run', async () => {
+  const { w, launcher } = setup();
+  const job = w.sim.queue(SBX, L(4), { name: 'ci / listed' });
+  await launcher.tick();
+  const [name] = vms(w);
+  w.sim.boot(SBX, name);
+  w.sim.take(SBX, name, job);
+  w.sim.finish(SBX, name, job);
+  let covers = 0;
+  w.github.recentRuns = async () => { covers += 1; return []; };
+  const found = await launcher.jobOf({ jobs: [] }, only(rows(w)));
+  assert.deepEqual(idName(found), { id: job.id, name: 'ci / listed' });
+  assert.equal(covers, 0);
+});
+
 test('review 7: with GCE\'s operation history unreadable, a vanished VM\'s row waits; it is classified once history reads', async () => {
   const { w, launcher } = setup();
   const job = w.sim.queue(SBX, L(4));

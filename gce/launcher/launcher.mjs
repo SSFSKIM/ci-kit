@@ -352,10 +352,24 @@ export class Launcher {
     if (hit) return jobRecord(hit);
     try {
       const since = new Date(Date.parse(row.at) - this.cfg.max_run_minutes * 60_000).toISOString();
-      for (const run of (await this.gh.runsCreatedSince(row.repo, since)).slice(0, 100)) {
-        const found = (await this.gh.listJobs(row.repo, run.id)).find((j) => j.runner_name === row.instance);
-        if (found) return jobRecord({ ...found, workflow: run.path });
-      }
+      const heldIn = async (runs) => {
+        for (const run of runs) {
+          const found = (await this.gh.listJobs(row.repo, run.id)).find((j) => j.runner_name === row.instance);
+          if (found) return jobRecord({ ...found, workflow: run.path });
+        }
+        return null;
+      };
+      const created = (await this.gh.runsCreatedSince(row.repo, since)).slice(0, 100);
+      const listed = await heldIn(created);
+      if (listed) return listed;
+      // Not there: the newest page of all runs, filtered here, its runs the listing lacks in the slots left (the filtered
+      // listing has answered empty for runs that existed, GitHub's Actions incident of 2026-12-02; readRepo's cover).
+      const ids = new Set(created.map((r) => r.id));
+      const recent = await this.gh.recentRuns(row.repo).catch((err) => {
+        this.log(`recent runs of ${row.repo}: ${err.message}`);
+        return [];
+      });
+      return await heldIn(recent.filter((r) => !ids.has(r.id) && Date.parse(r.created_at) >= Date.parse(since)).slice(0, 100 - created.length));
     } catch (err) {
       this.log(`job of ${row.instance}: ${err.message}`);
     }
