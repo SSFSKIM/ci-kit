@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
-import { mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
@@ -19,6 +19,18 @@ import { setupHash } from './hash.mjs';
 // same bound): a healthy one takes seconds, while each try at a mirror name the resolver cannot answer took 40 s, and
 // an update of them 6-12.5 min. It leaves a slow mirror's index changes two minutes.
 const APT_UPDATE_BOUND_S = 120;
+// A mirror can be slow and still sending, which no Acquire timeout catches: a consumer's hosted ubuntu-24.04 jobs
+// (2026-12-02) fetched one 186-package, 186 MB install from the runner's regional mirror at 60-110 KB/s, a 13.6 MB
+// package in 3.5 min; the step took 54 s on some jobs of a run, 15-16.5 min on others, and four jobs reached their
+// 30-minute limit mid-download. So a job whose downloads go through a mirror list (the hosted image's sources name
+// /etc/apt/apt-mirrors.txt) downloads before it installs, and the first mirror has the time the download takes at
+// 2 MB/s, and at least a minute: 93 s for that install. Healthy hosted mirrors gave apt 11-94 MB/s (arachne's 1167 MB
+// in 24 s; on 2026-12-02 azure.archive.ubuntu.com 88 MB in 8 s, archive.ubuntu.com 84 MB in 1 s) while us-west-2's
+// regional mirror sent 64 KB/s: 2 MB/s is over five times below the slowest healthy mirror and some twenty times
+// above the slow ones.
+// Past it the download is stopped and another mirror of the list put first; apt keeps the files it finished and
+// resumes the one it had begun, so each try fetches only what is left. At most three of a list's mirrors are tried.
+const APT_BUDGET_MIN_S = 60, APT_BUDGET_RATE = 2e6, APT_MIRROR_TRIES = 3;
 // A vendor's download address can redirect each request to another mirror, and the mirrors can hold different files
 // under one name (LibreOffice 26.8.3, 2026-11-29: a re-released dmg on some, the file the cask names on the rest), so
 // one request fails the cask's checksum and another passes it. Homebrew keeps a refused download and would reuse it:
@@ -54,6 +66,36 @@ const mirrorHost = (url) => {
   const host = URL.canParse(url) ? new URL(url).hostname : '';
   return /^[a-z0-9.-]+$/i.test(host) ? host : 'a mirror';
 };
+// What an apt install would download, as `--print-uris` names each file: 'URI' file size hash.
+const aptDownloads = (text) => lines(text).map((line) => /^'([^']*)' (\S+) (\d+) /.exec(line)).filter(Boolean)
+  .map(([, uri, name, size]) => ({ uri, name, size: Number(size) }));
+const bytesOf = (files) => files.reduce((sum, { size }) => sum + size, 0);
+const megabytes = (bytes) => (bytes / 1e6).toFixed(1);
+// The mirror list a download goes through (its URI is mirror+file:<list>/<path in the archive>), or null. The list's
+// path ends at the first of the URI's prefixes that is a file.
+async function mirrorListOf(uri) {
+  if (!uri.startsWith('mirror+file:')) return null;
+  const parts = uri.slice('mirror+file:'.length).replace(/^\/\/(?=\/)/, '').split('/');
+  for (let end = 2; end < parts.length; end++) {
+    const path = parts.slice(0, end).join('/');
+    const found = await stat(path).catch(() => null);
+    if (!found?.isDirectory()) return found?.isFile() ? path : null;
+  }
+  return null;
+}
+// A mirror list's entries in the order apt asks them for a file (apt's methods/mirror.cc): by their priority tag,
+// lowest first, a tie in a random order per file (kept in the list's order here). Each keeps its other tags.
+function mirrorEntries(text) {
+  return lines(text).filter((line) => !line.startsWith('#')).map((line, index) => {
+    const [uri, ...rest] = line.split('\t');
+    const tags = rest.join(' ').split(/\s+/).filter(Boolean);
+    const priority = Number(/^priority:(\d+)$/.exec(tags.find((tag) => tag.startsWith('priority:')) ?? '')?.[1] ?? Infinity);
+    return { uri, tags: tags.filter((tag) => !tag.startsWith('priority:')), priority, index };
+  }).sort((a, b) => a.priority - b.priority || a.index - b.index);
+}
+// The list naming its entries in this order, each with its place as its priority.
+const mirrorListText = (order) => order.map(({ uri, tags }, place) => `${uri}\t${[...tags, `priority:${place + 1}`].join(' ')}\n`).join('');
+
 export const reportError = (error) => {
   console.error(`::error::${escapeMessage(`ci-kit setup: ${error.message}`)}`);
   process.exitCode = 1;
@@ -287,7 +329,8 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
       // at a bound past which the lists present serve the install (in a job: a bake has the time, and an image should
       // carry current versions). A name they do not know (no lists, or lists older than the package): an update with no
       // bound, since there is no install without it.
-      const probe = await attempt(sudo, ['-n', aptGet, 'install', '--print-uris', '-qq', '-y', '--no-install-recommends', ...missing], `apt download query for ${names}`);
+      const downloadQuery = () => attempt(sudo, ['-n', aptGet, 'install', '--print-uris', '-qq', '-y', '--no-install-recommends', ...missing], `apt download query for ${names}`);
+      const probe = await downloadQuery();
       if (probe.code !== 0) {
         console.log(`ci-kit setup: the apt lists on this machine cannot place ${names} (${lines(probe.stderr.trim() || probe.stdout.trim()).at(-1) ?? `exit ${probe.signal || probe.code}`}); updating them`);
         await run(sudo, ['-n', aptGet, 'update', ...acquire], `apt update for ${names}`, true);
@@ -299,8 +342,86 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
           annotation('warning', `ci-kit setup: apt's index update for ${names} ${why}; installing against the lists on this machine`);
         }
       } else console.log(`ci-kit setup: with the apt lists on this machine nothing needs downloading for ${names}; no index update`);
-      // Set it after sudo, whose normal environment filtering drops DEBIAN_FRONTEND.
-      await run(sudo, ['-n', 'env', 'DEBIAN_FRONTEND=noninteractive', aptGet, 'install', ...acquire, '-y', '--no-install-recommends', ...missing], `apt install ${missing.join(', ')}`, true);
+
+      // The one mirror list the downloads go through, or null (none, or several).
+      const mirrorListFor = async (files) => {
+        const found = unique(await Promise.all(files.map(({ uri }) => mirrorListOf(uri)))).filter(Boolean);
+        return found.length === 1 ? found[0] : null;
+      };
+      // A job's download, moved on from a slow mirror (APT_BUDGET_MIN_S). Only the order of the mirrors the machine's
+      // own list names changes, and only in a job: a self-hosted machine or pool image whose sources name no list has no
+      // other mirror to go to, and a bake has the time (and its image must keep its list as it was). The list is changed
+      // in place, since apt names its index files after the sources' mirror+file URI and not after the mirrors in it, and
+      // put back after the install (restoreList); a job cut off before then leaves its machine the same mirrors in
+      // another order. Whatever the download leaves unfinished, the install fetches.
+      let restoreList;
+      async function downloadAcrossMirrors() {
+        const query = await downloadQuery(); // the update may have brought other versions
+        let files = query.code === 0 ? aptDownloads(query.stdout) : [];
+        const list = await mirrorListFor(files);
+        const original = list && await readFile(list, 'utf8').catch(() => null);
+        const entries = original ? mirrorEntries(original) : [];
+        if (entries.length < 2) return;
+        const shown = printable(list);
+        let staging, changed = false;
+        const place = async (text) => {
+          changed = true;
+          staging ??= await mkdtemp(join(tmpdir(), 'ci-kit-apt-mirrors-'));
+          await writeFile(join(staging, 'list'), text);
+          await run(sudo, ['-n', 'cp', join(staging, 'list'), list], `apt mirror list ${shown}`);
+        };
+        restoreList = async () => {
+          try { if (changed) await place(original); }
+          catch (error) { annotation('warning', `ci-kit setup: ${shown} could not be put back as it was, and names its mirrors in the order this step left: ${error.message}`); }
+          finally { if (staging) await rm(staging, { recursive: true, force: true }); }
+        };
+        const switchTo = (order) => place(mirrorListText(order)).then(() => true, (error) => {
+          annotation('warning', `ci-kit setup: ${shown} could not be changed (${error.message}); the install downloads what is left`);
+          return false;
+        });
+        const tries = Math.min(entries.length, APT_MIRROR_TRIES), count = files.length, total = bytesOf(files);
+        const budgetFor = (bytes) => Math.max(APT_BUDGET_MIN_S, Math.ceil(bytes / APT_BUDGET_RATE));
+        console.log(`ci-kit setup: apt downloads ${count} files (${megabytes(total)} MB) for ${names} before installing them; a mirror of ${shown} that has not finished in ${budgetFor(total)} s is passed over for the next`);
+        const fetched = []; // what each try's first mirror finished (a file it had begun apt resumes, from any mirror)
+        for (let k = 0; ; k++) {
+          const host = mirrorHost(entries[k].uri), left = bytesOf(files), budget = budgetFor(left);
+          const download = await attempt(sudo, ['-n', 'timeout', '--kill-after=10', String(budget), aptGet, 'install', '--download-only', ...acquire, '-y', '--no-install-recommends', ...missing], `apt download for ${names}`, true);
+          if (download.code === 0) {
+            if (k) console.log(`ci-kit setup: apt's download finished from ${host}`);
+            return;
+          }
+          // timeout's own exits: 124 after its signal, 137 when the download needed its KILL.
+          if (download.code !== 124 && download.code !== 137) {
+            console.log(`ci-kit setup: apt's download from ${host} failed (${download.signal || download.code}); the install asks for what is left`);
+            return;
+          }
+          const after = await downloadQuery();
+          if (after.code !== 0) return;
+          const rest = aptDownloads(after.stdout);
+          if (!rest.length) return;
+          fetched.push(left - bytesOf(rest));
+          const slow = `apt's download from ${host} is slow: in ${budget} s it finished ${megabytes(fetched[k])} MB, and ${count - rest.length} of ${count} files (${megabytes(total - bytesOf(rest))} of ${megabytes(total)} MB) are done`;
+          files = rest;
+          if (k + 1 < tries) {
+            const next = entries[k + 1];
+            if (!(await switchTo([next, ...entries.filter((entry) => entry !== next)]))) return;
+            annotation('warning', `ci-kit setup: ${slow}; ${mirrorHost(next.uri)} is put first in ${shown} and the download goes on (switch ${k + 1} of ${tries - 1})`);
+            continue;
+          }
+          // Every try spent: the mirror that finished the most is the best known, and the install takes the rest from it.
+          const best = entries[fetched.indexOf(Math.max(...fetched))];
+          if (!(await switchTo([best, ...entries.filter((entry) => entry !== best)]))) return;
+          const each = entries.slice(0, tries).map((entry, i) => `${mirrorHost(entry.uri)} ${megabytes(fetched[i])} MB`).join(', ');
+          annotation('warning', `ci-kit setup: ${slow}. Every mirror tried was slow (finished in its time: ${each}), so the install downloads the other ${rest.length} files (${megabytes(bytesOf(rest))} MB) with no bound, from ${mirrorHost(best.uri)} first`);
+          return;
+        }
+      }
+
+      try {
+        if (mode === 'job' && (probe.code !== 0 || await mirrorListFor(aptDownloads(probe.stdout)))) await downloadAcrossMirrors();
+        // Set it after sudo, whose normal environment filtering drops DEBIAN_FRONTEND.
+        await run(sudo, ['-n', 'env', 'DEBIAN_FRONTEND=noninteractive', aptGet, 'install', ...acquire, '-y', '--no-install-recommends', ...missing], `apt install ${missing.join(', ')}`, true);
+      } finally { await restoreList?.(); }
       installed.push(...missing.map((name) => `apt:${name}`));
     }
   }
