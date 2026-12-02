@@ -83,18 +83,23 @@ async function mirrorListOf(uri) {
   }
   return null;
 }
-// A mirror list's entries in the order apt asks them for a file (apt's methods/mirror.cc): by their priority tag,
-// lowest first, a tie in a random order per file (kept in the list's order here). Each keeps its other tags.
+// A mirror list's entries in the order apt asks them for every file (apt's methods/mirror.cc sorts them by their
+// priority tag, lowest first), or null where apt fixes no such order or the text is no plain list: an entry without a
+// priority or sharing one (apt orders a tie at random for each file), a tag that narrows an entry to some files, a
+// line that is no URL (a compressed list, which apt also reads). The hosted image's list has an order.
 function mirrorEntries(text) {
-  return lines(text).filter((line) => !line.startsWith('#')).map((line, index) => {
+  const entries = lines(text).filter((line) => !line.startsWith('#')).map((line) => {
     const [uri, ...rest] = line.split('\t');
     const tags = rest.join(' ').split(/\s+/).filter(Boolean);
-    const priority = Number(/^priority:(\d+)$/.exec(tags.find((tag) => tag.startsWith('priority:')) ?? '')?.[1] ?? Infinity);
-    return { uri, tags: tags.filter((tag) => !tag.startsWith('priority:')), priority, index };
-  }).sort((a, b) => a.priority - b.priority || a.index - b.index);
+    const priority = tags.length === 1 ? /^priority:(\d+)$/.exec(tags[0])?.[1] : undefined;
+    const plain = URL.canParse(uri) && ['http:', 'https:', 'ftp:', 'file:'].includes(new URL(uri).protocol);
+    return plain && priority !== undefined ? { uri, priority: Number(priority) } : null;
+  });
+  if (entries.some((entry) => !entry) || new Set(entries.map(({ priority }) => priority)).size !== entries.length) return null;
+  return entries.sort((a, b) => a.priority - b.priority);
 }
 // The list naming its entries in this order, each with its place as its priority.
-const mirrorListText = (order) => order.map(({ uri, tags }, place) => `${uri}\t${[...tags, `priority:${place + 1}`].join(' ')}\n`).join('');
+const mirrorListText = (order) => order.map(({ uri }, place) => `${uri}\tpriority:${place + 1}\n`).join('');
 
 export const reportError = (error) => {
   console.error(`::error::${escapeMessage(`ci-kit setup: ${error.message}`)}`);
@@ -348,27 +353,35 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
         const found = unique(await Promise.all(files.map(({ uri }) => mirrorListOf(uri)))).filter(Boolean);
         return found.length === 1 ? found[0] : null;
       };
-      // A job's download, moved on from a slow mirror (APT_BUDGET_MIN_S). Only the order of the mirrors the machine's
-      // own list names changes, and only in a job: a self-hosted machine or pool image whose sources name no list has no
-      // other mirror to go to, and a bake has the time (and its image must keep its list as it was). The list is changed
-      // in place, since apt names its index files after the sources' mirror+file URI and not after the mirrors in it, and
-      // put back after the install (restoreList); a job cut off before then leaves its machine the same mirrors in
-      // another order. Whatever the download leaves unfinished, the install fetches.
+      // A job's download, moved on from a slow mirror (APT_BUDGET_MIN_S), on a GitHub-hosted runner only. Only the order
+      // of the mirrors the machine's own list names changes, and the list is changed in place, since apt names its index
+      // files after the sources' mirror+file URI and not after the mirrors in it. It is put back after the install
+      // (restoreList), but a job cancelled before then cannot put it back, so this runs only where the machine goes with
+      // the job: a self-hosted machine keeps its list as its owner wrote it, and a bake has the time, and its image must
+      // keep its list. Whatever the download leaves unfinished, the install fetches.
       let restoreList;
       async function downloadAcrossMirrors() {
         const query = await downloadQuery(); // the update may have brought other versions
         let files = query.code === 0 ? aptDownloads(query.stdout) : [];
         const list = await mirrorListFor(files);
-        const original = list && await readFile(list, 'utf8').catch(() => null);
-        const entries = original ? mirrorEntries(original) : [];
-        if (entries.length < 2) return;
+        const original = list && await readFile(list).catch(() => null); // put back byte for byte
+        const entries = original && mirrorEntries(original.toString('utf8'));
+        if (!(entries?.length > 1)) return;
         const shown = printable(list);
         let staging, changed = false;
-        const place = async (text) => {
-          changed = true;
+        // Written beside the list and renamed over it, so apt never reads a list half written.
+        const place = async (bytes) => {
           staging ??= await mkdtemp(join(tmpdir(), 'ci-kit-apt-mirrors-'));
-          await writeFile(join(staging, 'list'), text);
-          await run(sudo, ['-n', 'cp', join(staging, 'list'), list], `apt mirror list ${shown}`);
+          const staged = join(staging, 'list'), next = join(dirname(list), `.${basename(list)}.ci-kit-${randomBytes(4).toString('hex')}`);
+          await writeFile(staged, bytes, { mode: 0o644 });
+          try {
+            await run(sudo, ['-n', 'cp', staged, next], `apt mirror list ${shown}`);
+            await run(sudo, ['-n', 'mv', '-f', next, list], `apt mirror list ${shown}`);
+          } catch (error) {
+            await attempt(sudo, ['-n', 'rm', '-f', next], `apt mirror list ${shown}`).catch(() => {});
+            throw error;
+          }
+          changed = true;
         };
         restoreList = async () => {
           try { if (changed) await place(original); }
@@ -376,7 +389,7 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
           finally { if (staging) await rm(staging, { recursive: true, force: true }); }
         };
         const switchTo = (order) => place(mirrorListText(order)).then(() => true, (error) => {
-          annotation('warning', `ci-kit setup: ${shown} could not be changed (${error.message}); the install downloads what is left`);
+          annotation('warning', `ci-kit setup: ${shown} could not be changed, and is as it was (${error.message}); the install downloads what is left`);
           return false;
         });
         const tries = Math.min(entries.length, APT_MIRROR_TRIES), count = files.length, total = bytesOf(files);
@@ -400,7 +413,12 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
           const rest = aptDownloads(after.stdout);
           if (!rest.length) return;
           fetched.push(left - bytesOf(rest));
-          const slow = `apt's download from ${host} is slow: in ${budget} s it finished ${megabytes(fetched[k])} MB, and ${count - rest.length} of ${count} files (${megabytes(total - bytesOf(rest))} of ${megabytes(total)} MB) are done`;
+          const progress = `${count - rest.length} of ${count} files (${megabytes(total - bytesOf(rest))} of ${megabytes(total)} MB) are done`;
+          if (!(await mirrorListFor(rest))) {
+            annotation('warning', `ci-kit setup: apt's download had not finished in ${budget} s, and ${progress}; what is left does not come through ${shown}, so the install fetches it with no bound`);
+            return;
+          }
+          const slow = `apt's download from ${host} is slow: in ${budget} s it finished ${megabytes(fetched[k])} MB, and ${progress}`;
           files = rest;
           if (k + 1 < tries) {
             const next = entries[k + 1];
@@ -418,7 +436,7 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
       }
 
       try {
-        if (mode === 'job' && (probe.code !== 0 || await mirrorListFor(aptDownloads(probe.stdout)))) await downloadAcrossMirrors();
+        if (mode === 'job' && env.RUNNER_ENVIRONMENT === 'github-hosted' && (probe.code !== 0 || await mirrorListFor(aptDownloads(probe.stdout)))) await downloadAcrossMirrors();
         // Set it after sudo, whose normal environment filtering drops DEBIAN_FRONTEND.
         await run(sudo, ['-n', 'env', 'DEBIAN_FRONTEND=noninteractive', aptGet, 'install', ...acquire, '-y', '--no-install-recommends', ...missing], `apt install ${missing.join(', ')}`, true);
       } finally { await restoreList?.(); }
