@@ -11,8 +11,10 @@ import {
 import { createRoom, limitsCache, readLimits } from '../room.mjs';
 import { createPreparation } from '../preparation.mjs';
 import { natDay } from '../ledger.mjs';
+import { tailLines } from './gce-data.mjs';
 
 const SETTLE_BUDGET_MS = 15_000;
+const CONSOLE_BYTES = 64 * 1024; // of the 1 MB the API keeps: hundreds of lines, far more than a tail needs
 const SETTLE_PARALLEL = 4;
 const SEND_SKEW_MS = 2_000;
 const INSERT_DEADLINE_MS = 40_000;
@@ -181,6 +183,16 @@ export function createProvider({ gce, cfg, config, now = Date.now, log = () => {
         }
         return [a.alloc, { telemetry: [], ...(value ? { terminal: { kind: 'terminal', value } } : {}) }];
       })));
+    },
+
+    // The last lines of serial port 1 (the boot, systemd's units, the runner's own lines), or null once the VM is gone.
+    // Cloud Logging drops port 1 (gce/deploy.sh base): this API is the one place it can be read, and only while the VM lives.
+    async consoleTail(instance) {
+      const out = await gce.serialPortOutput(instance.candidate?.zone ?? instance.zone, instance.runner ?? instance.name, { port: 1, start: -CONSOLE_BYTES });
+      if (!out) return null;
+      const text = out.contents ?? '';
+      // Read from inside the port's output, the first line is cut where the read began: it is dropped.
+      return tailLines(Number(out.start) > 0 ? text.slice(text.indexOf('\n') + 1) : text);
     },
 
     async cleanupOrphans(inventory) {

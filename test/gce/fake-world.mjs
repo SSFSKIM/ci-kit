@@ -120,6 +120,14 @@ export function world({ start, repos = { 'SSFSKIM/ci-kit-sandbox': { private: tr
       log.push(`read ${path} ${name}`);
       return inst.attrs?.[path] ?? null;
     },
+    // A VM's serial port: its `serial` text, all of it (a negative start past its length reads from byte 0, as the
+    // API's does). hooks.serialPort(zone, name, opts) answers instead when set (it may throw, or never settle).
+    serialPortOutput: async (zone, name, opts) => {
+      log.push(`read serial ${name}`);
+      if (hooks.serialPort) return hooks.serialPort(zone, name, opts);
+      const inst = g.instances.find((i) => i.name === name && i.zone.endsWith(zone));
+      return inst ? { contents: inst.serial ?? '', start: '0', next: String((inst.serial ?? '').length) } : null;
+    },
   };
 
   const listOperations = (zone, filter) => g.ops.filter((o) => filter.includes(o.targetLink.split('/').pop()) && o.zone === zone).map(({ body, ...o }) => structuredClone(o));

@@ -37,6 +37,9 @@ const DAILY_AFTER_MS = 5 * 60_000;
 // How long a launch waits for the placements' limits (room.mjs) when the cache must read them: the read runs beside the
 // tick's other reads and is done long before, so this only bounds a slow one, after which the walk runs without them.
 const LIMITS_WAIT_MS = 3_000;
+// How long a tick waits for the consoles of its never-online VMs (logConsoles): each is one small GET, run beside the
+// launches and the cleanup, so this only bounds a slow one, which is read again next tick.
+export const CONSOLE_WAIT_MS = 5_000;
 // The reruns rows owe (settleReruns): each run owed one is read at most every RERUN_EVERY_MS (GitHub fails a lost job
 // at once or about 10 min after its runner went, and the run completes after that, so a few minutes' lag costs little
 // against the REST budget every tool shares), and at most RERUN_RUNS_PER_TICK runs a tick, so a burst of losses
@@ -54,7 +57,7 @@ const day = (ms) => new Date(ms).toISOString().slice(0, 10);
 const iso = (ms) => new Date(ms).toISOString();
 const NEVER = new Promise(() => {});
 
-// deps: {provider, gh, ledger, cfg, config, now, log, error, random, alert, after, stockouts, rerunChecks}. A caller may
+// deps: {provider, gh, ledger, cfg, config, now, log, error, random, alert, after, stockouts, rerunChecks, consoles}. A caller may
 // supply gce/limits instead of provider to construct the same GCE adapter. error(message, fields) logs at ERROR
 // what a log-based alert watches (gce/deploy.sh alert), log otherwise.
 // cfg: the gce.json it runs, config: that file's commit.
@@ -70,6 +73,7 @@ export class Launcher {
     this.insertDeadlineMs ??= INSERT_DEADLINE_MS;
     this.stockouts ??= stockoutMemory(); // the server passes one kept across ticks (logic.mjs stockoutMemory)
     this.rerunChecks ??= new Map(); // `repo#run` → when it was last read for its owed rerun; the server keeps one across ticks
+    this.consoles ??= new Set(); // the never-online VMs whose console was logged (logConsoles); the server keeps one across ticks
     this.after ??= (ms) => {
       let timer;
       const promise = new Promise((resolve) => { timer = setTimeout(resolve, ms); });
@@ -109,8 +113,10 @@ export class Launcher {
     const seen = await preparation.time('observe', () => this.observe(preparation));
     // Launches start first, and the cleanup runs beside them: neither waits for the other. Launching before cleaning
     // up can only under-admit for a tick (a VM about to be deleted still counts against max_vcpus), never over-admit.
+    // The never-online report's console reads run beside both.
     seen.cleaning = this.cleanUp(seen, out);
-    const done = await Promise.allSettled([this.launchAll(seen, out, deadline, preparation), seen.cleaning]);
+    const reported = this.reportNeverOnline(seen);
+    const done = await Promise.allSettled([this.launchAll(seen, out, deadline, preparation), seen.cleaning, reported]);
     const failed = done.find((d) => d.status === 'rejected');
     if (failed) throw failed.reason;
     await this.daily(seen);
@@ -541,10 +547,12 @@ export class Launcher {
 
   // A VM that booted but whose runner never came online covers no job (logic.mjs neverOnline), and is logged at ERROR
   // each tick until the idle rule removes it: its egress may be broken, behind a NAT (egress `nat`) its region's NAT
-  // missing, misconfigured or out of ports (spec M6).
+  // missing, misconfigured or out of ports (spec M6). The entries are logged at once; the returned promise is the
+  // consoles' (logConsoles), and never rejects.
   reportNeverOnline(seen) {
     const now = this.now();
-    for (const v of runnersNeverOnline({ instances: seen.instances, runners: seen.runners, now, claimed: seen.claimed })) {
+    const named = runnersNeverOnline({ instances: seen.instances, runners: seen.runners, now, claimed: seen.claimed });
+    for (const v of named) {
       const region = v.zone.replace(/-[a-z]$/, '');
       const runningSeconds = Math.round((now - v.running) / 1000);
       const check = v.egress === 'nat' ? `the Cloud NAT of ${region}` : 'its external address and GitHub\'s status';
@@ -552,12 +560,44 @@ export class Launcher {
         `it covers no job. Its egress may be broken: check ${check}`,
       { event: 'runner-never-online', instance: v.name, zone: v.zone, region, runningSeconds });
     }
+    return this.logConsoles(seen, named);
+  }
+
+  // The tail of a never-online VM's console, logged once beside its runner-never-online entries: where its boot or its
+  // runner stopped, which nothing else keeps (Cloud Logging drops the console, and the idle rule deletes the VM). Its
+  // own event, so the alert's metric does not count it (gce/deploy.sh alert). Once a VM for the process's life
+  // (this.consoles); a read that fails or is not done in CONSOLE_WAIT_MS is logged and tried again next tick, and
+  // never fails the tick. A provider without consoleTail (EC2) logs none.
+  async logConsoles(seen, named) {
+    const live = new Set(seen.instances.map((i) => i.name));
+    for (const name of this.consoles) if (!live.has(name)) this.consoles.delete(name);
+    const due = named.filter((v) => !this.consoles.has(v.name) && this.providerOf(v)?.consoleTail);
+    if (!due.length) return;
+    let expired = false;
+    const wait = this.after(CONSOLE_WAIT_MS);
+    await Promise.race([
+      Promise.all(due.map(async (v) => {
+        try {
+          const lines = await this.providerOf(v).consoleTail(v);
+          if (expired) return;
+          this.consoles.add(v.name);
+          if (!lines) return; // gone since the listing: nothing left to read
+          const tail = lines.length ? `its serial console's last ${lines.length} lines:\n${lines.join('\n')}` : 'its serial console is empty';
+          this.error(`runner never online: ${v.name} (${v.machine}@${v.zone}), ${tail}`,
+            { event: 'runner-never-online-console', instance: v.name, zone: v.zone, region: v.zone.replace(/-[a-z]$/, '') });
+        } catch (err) {
+          if (!expired) this.log(`console of ${v.name}: ${err.message}; read again next tick`);
+        }
+      })),
+      wait.promise.then(() => { expired = true; }),
+    ]);
+    wait.cancel();
+    if (expired) this.log(`never-online consoles: not all read in ${CONSOLE_WAIT_MS / 1000} s; the rest are read next tick`);
   }
 
   // ── launches ───────────────────────────────────────────────────────────────────────────────────────────────────
 
   async launchAll(seen, out, deadline, preparation) {
-    this.reportNeverOnline(seen);
     const plan = planLaunches({
       queued: seen.queued, instances: seen.instances, runners: seen.demand, now: this.now(), cfg: this.cfg, complete: seen.complete, claimed: seen.claimed,
       rows: seen.rows, unknown: seen.unknown, admission: false,

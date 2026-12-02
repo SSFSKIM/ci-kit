@@ -234,7 +234,9 @@ GitHub. A tick:
    `ci-kit/job`). Static job 119166794835 waited 126 s on 2026-10-21 behind a VM whose job had just ended. Nor is a
    VM unclaimed whose runner never came online 3 minutes after the VM started: it booted but cannot reach GitHub
    (under `egress: "nat"`, its region's NAT missing, misconfigured or out of ports), and the launcher logs it at ERROR each tick,
-   `runner never online` with its zone and region, until the idle rule removes it;
+   `runner never online` with its zone and region, until the idle rule removes it. The first time, it also logs the
+   last 40 lines of the VM's serial console (boot, systemd, the runner's own lines), which show where it stopped:
+   `gcloud logging read 'jsonPayload.event="runner-never-online-console"' --project=ssfskim-ci-kit --freshness=1h --format='value(jsonPayload.message)'`;
    then, with what those launches leave of `max_vcpus` and only when no queued job waits, pre-launches the VMs of
    each run that has begun before its pool jobs are queued (Pre-launch, below), and races an insert still unsettled
    after 20 s with a second allocation (The race of a slow insert, below). A launching row whose insert never settled
@@ -873,6 +875,7 @@ deleted VM's boot, remove the exclusion
 (`gcloud logging sinks update _Default --remove-exclusions=ci-kit-serial-console --project=ssfskim-ci-kit`), rerun
 the job, then read it with
 `gcloud logging read 'logName="projects/ssfskim-ci-kit/logs/serialconsole.googleapis.com%2Fserial_port_1_output" AND resource.labels.instance_id="<id>"' --project=ssfskim-ci-kit`.
+A VM whose runner never came online needs none of this: the launcher logs its console's tail (The launcher, step 3).
 
 **The job VM.** At boot, `ci-kit-gce-job.service` runs `gce/vm/job.mjs`: it drops the job container's TCP and UDP
 to `169.254.169.254` except port 53 (GCE's resolver lives there), runs one job container from
