@@ -30,7 +30,7 @@ export function world({ start, repos = { 'SSFSKIM/ci-kit-sandbox': { private: tr
     insertErrors: [], // [{match: (zone, body) => bool, error: () => Error, accepted?: true}] consumed in order
   };
   const gh = {
-    runners: new Map(), runs: [], jobs: [], comments: [], repos,
+    runners: new Map(), runs: [], jobs: [], comments: [], repos, logs: new Map(),
     issues: [{ number: 1, title: 'pool ledger', state: 'open', created_at: '2026-10-15T23:18:00Z', older: 0 }],
   };
   let nextIssue = 100;
@@ -180,6 +180,13 @@ export function world({ start, repos = { 'SSFSKIM/ci-kit-sandbox': { private: tr
       const job = gh.jobs.find((j) => j.id === id);
       if (!job) throw httpError(404, 'Not Found');
       return { run_attempt: 1, conclusion: null, ...job, labels: [...job.labels] };
+    },
+    // A job's log as GitHub serves it once its redirect is followed: gh.logs' text for the job, else one ending on an
+    // ordinary failed step. hooks.jobLog(id): a promise the read waits on first (it may reject: a failed read).
+    jobLog: async (repo, id) => {
+      log.push(`job log ${id}`);
+      await hooks.jobLog?.(id);
+      return gh.logs.get(id) ?? `${new Date(clock).toISOString()} ##[error]Process completed with exit code 1.\n`;
     },
     rerunJob: async (repo, id) => rerun(repo, gh.jobs.find((j) => j.id === id)?.run_id, `rerun job ${id}`),
     rerunFailedJobs: async (repo, id) => rerun(repo, id, `rerun failed jobs of run ${id}`),

@@ -21,7 +21,7 @@ import { queuedPoolJobs } from '../../pool/agent/logic.mjs';
 import {
   allocationId, repoLabel, planLaunches, runnersNeverOnline, quotaBlocks, insertOutcome, walkPlacements, stockoutMemory,
   jitRequest, reviewInstances, reviewRows, orphanRunners, reportable, claimedInstances,
-  raceAttempts, walkRecord, unsettledInsert, quotaMetric, lostRunner, RACE_AFTER_MS,
+  raceAttempts, walkRecord, unsettledInsert, quotaMetric, lostRunner, shutdownSignalled, RACE_AFTER_MS,
 } from './logic.mjs';
 import { planPrelaunches } from './prelaunch.mjs';
 import { createPreparation } from './preparation.mjs';
@@ -947,11 +947,12 @@ export class Launcher {
   // allows only once the run has completed. Each run owed one is read (a conditional read, free while unchanged) at
   // the cadence above, the least recently read first, and once completed its rows are settled: a run that failed in
   // the attempt the job ran in, below the attempt cap, in a repo still served and for an event served, whose job
-  // failed because its runner was lost (logic.mjs lostRunner), is rerun: the one job (with the jobs that need it)
-  // when one is owed, its failed jobs when several are. Anything else is dropped with its reason. A fired rerun moves
-  // the run's attempt on, so no attempt is rerun twice whatever overlapping ticks or a restart do; a rerun GitHub
-  // refuses because the run is running again (another launcher's won) stays owed, and a later read settles it from
-  // the attempt it shows. A transient failure also leaves it owed; a row leaves the store's window 26 h after it ended.
+  // failed because its runner was lost (notLost), is rerun: the one job (with the jobs that need it) when one is
+  // owed, its failed jobs when several are. Anything else is dropped with its reason. A fired rerun moves the run's
+  // attempt on, so no attempt is rerun twice whatever overlapping ticks or a restart do; a rerun GitHub refuses
+  // because the run is running again (another launcher's won) stays owed, and a later read settles it from the
+  // attempt it shows. A transient failure also leaves it owed, but for a job log's read (notLost); a row leaves the
+  // store's window 26 h after it ended.
   async settleReruns(seen) {
     const runs = new Map();
     for (const r of seen.rowOf.values()) {
@@ -1010,7 +1011,7 @@ export class Launcher {
         const reason = job.run_attempt !== run.run_attempt ? `run ${id} is at attempt ${run.run_attempt}, the job ran in ${job.run_attempt}`
           : run.conclusion !== 'failure' ? `run ${id} ${run.conclusion}`
             : job.conclusion !== 'failure' ? `job ${job.conclusion}`
-              : !lostRunner(job, Date.parse(row.deleted)) ? 'not a lost runner' : null;
+              : await this.notLost(repo, job, Date.parse(row.deleted), go);
         if (reason) await drop(reason, [row]);
         else lost.push(row);
       }
@@ -1036,6 +1037,22 @@ export class Launcher {
       if (err === CUT) return CUT;
       this.log(`rerun of run ${id} in ${repo}: ${err.message}; owed still`);
     }
+  }
+
+  // Why a failed job's end was not its runner's loss (logic.mjs lostRunner), or null when it was. Its log is read only
+  // when only the log can tell; a log that cannot be read proves nothing, so the job is not rerun.
+  async notLost(repo, job, preemptedAt, go) {
+    const lost = lostRunner(job, preemptedAt);
+    if (lost !== null) return lost ? null : 'not a lost runner';
+    go();
+    let log;
+    try {
+      log = await this.gh.jobLog(repo, job.id);
+    } catch (err) {
+      this.log(`rerun: the log of ${job.name} (${job.id}) in ${repo} is unread: ${err.message}`);
+      return 'not a lost runner (its log unread)';
+    }
+    return shutdownSignalled(log) ? null : 'not a lost runner';
   }
 
   // ── the daily line ─────────────────────────────────────────────────────────────────────────────────────────────
