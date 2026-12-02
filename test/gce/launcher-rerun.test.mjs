@@ -9,7 +9,7 @@ import { Launcher } from '../../gce/launcher/launcher.mjs';
 import { createGceLedger } from '../../gce/launcher/ledger-store.mjs';
 import { parseRow, renderRow } from '../../gce/launcher/ledger.mjs';
 import { ONE_REGION_CFG } from './config-fixtures.mjs';
-import { lostRunner } from '../../gce/launcher/logic.mjs';
+import { lostRunner, shutdownSignalled } from '../../gce/launcher/logic.mjs';
 
 const SBX = 'SSFSKIM/ci-kit-sandbox';
 const CFG = { ...ONE_REGION_CFG, repos: [{ repo: SBX }] };
@@ -40,6 +40,9 @@ function setup({ w = world({ start: T0 }) } = {}) {
 const rowOf = (w, name) => w.gh.comments.map((c) => parseRow(c.body)).find((r) => r?.instance === name);
 const reruns = (w) => w.log.filter((l) => l.startsWith('rerun'));
 const runReads = (w) => w.log.filter((l) => l.startsWith('get run')).length;
+const logReads = (w) => w.log.filter((l) => l.startsWith('job log')).length;
+// The runner's own line on a shutdown signal, as a job's log ends with it.
+const SHUTDOWN = '##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.';
 
 const iso = (ms) => new Date(ms).toISOString();
 const steps = (last) => [{ name: 'Set up job', status: 'completed', conclusion: 'success' }, { name: 'test', ...last }];
@@ -48,7 +51,9 @@ const steps = (last) => [{ name: 'Set up job', status: 'completed', conclusion: 
 // the job it held, and GitHub fails the job and frees the runner. `ending`: how the job ended. `lost`: its runner
 // went outright (GitHub's lost-runner failure, its running step never concluded); `shutdown`: the guest's shutdown
 // failed the running step as the VM went; `before`: it failed on its own and reported, and the VM was preempted
-// afterwards, as it wound down; `upload`: its gate step failed, and the VM went during the upload after it.
+// afterwards, as it wound down; `upload`: its gate step failed, and the VM went during the upload after it;
+// `signalled`: the shutdown failed its running step inside the notice and the runner cancelled nothing;
+// `signalled-red`: its test failed inside the notice, then the shutdown failed the always() upload after it.
 async function lose(w, launcher, { name = 'ci / unit', run, ending = 'lost' } = {}) {
   const job = w.sim.queue(SBX, L(4), { name, run });
   const before = new Set(w.g.instances.map((i) => i.name));
@@ -72,6 +77,22 @@ async function lose(w, launcher, { name = 'ci / unit', run, ending = 'lost' } = 
       { name: 'Set up job', status: 'completed', conclusion: 'success' },
       ...(ending === 'cancelled-red' ? [{ name: 'gate', status: 'completed', conclusion: 'failure', completed_at: iso(w.now() - 36_000) }] : []),
       { name: 'test', status: 'completed', conclusion: 'cancelled', completed_at: iso(w.now() - 12_000) },
+    ] });
+  }
+  // The second shape production shows (2026-12-02): the shutdown failed the running checkout 12 s before GCE's record,
+  // nothing was cancelled, every later step was skipped but the runner's closing one, and the job ended a second
+  // later; only its log's last line says the runner was stopped.
+  const done = (name, conclusion, before) => ({ name, status: 'completed', conclusion, completed_at: iso(w.now() - before) });
+  if (ending === 'signalled') {
+    Object.assign(job, { completed_at: iso(w.now() - 11_000), steps: [
+      done('Set up job', 'success', 41_000), done('Check out', 'failure', 12_000), done('test', 'skipped', 12_000),
+      done('Post Check out', 'skipped', 12_000), done('Complete job', 'success', 12_000),
+    ] });
+  }
+  if (ending === 'signalled-red') {
+    Object.assign(job, { completed_at: iso(w.now() - 9_000), steps: [
+      done('Set up job', 'success', 41_000), done('Check out', 'success', 38_000), done('test', 'failure', 25_000),
+      done('Upload artifacts', 'failure', 10_000), done('Complete job', 'success', 10_000),
     ] });
   }
   if (ending === 'upload') { // the gate step failed, then the VM went during the artifact upload after it
@@ -326,7 +347,69 @@ test('a job whose running step the shutdown cancelled before GCE recorded the pr
   await ticks(red.w, red.launcher, 6);
   assert.deepEqual(reruns(red.w), []);
   assert.deepEqual([rowOf(red.w, b.vm).rerun.state, rowOf(red.w, b.vm).rerun.reason], ['dropped', 'not a lost runner']);
+  assert.deepEqual([logReads(lostJob.w), logReads(red.w)], [0, 0], 'the steps decide: no log is read');
 });
+
+test('a job the shutdown failed inside the notice, nothing cancelled, is rerun when its log ends on the runner\'s shutdown line; not without the line, nor when GitHub has no log', async () => {
+  const signalled = setup();
+  const a = await lose(signalled.w, signalled.launcher, { ending: 'signalled' });
+  signalled.w.gh.logs.set(a.job.id, `\uFEFF${iso(T0)} ##[group]Run actions/checkout@v4\n${iso(T0)} ${SHUTDOWN}\n`);
+  complete(a.run);
+  await ticks(signalled.w, signalled.launcher, 6);
+  assert.deepEqual(reruns(signalled.w), [`rerun job ${a.job.id}`]);
+  assert.equal(rowOf(signalled.w, a.vm).rerun.state, 'fired');
+  assert.equal(logReads(signalled.w), 1, 'its log is read once, when its steps leave the answer to it');
+
+  const red = setup(); // the same steps, and a log with no shutdown: a checkout that failed on its own
+  const b = await lose(red.w, red.launcher, { ending: 'signalled' });
+  complete(b.run);
+  await ticks(red.w, red.launcher, 6);
+  assert.deepEqual(reruns(red.w), []);
+  assert.deepEqual([rowOf(red.w, b.vm).rerun.state, rowOf(red.w, b.vm).rerun.reason], ['dropped', 'not a lost runner']);
+
+  // A test that failed on its own inside the notice, then the always() upload the shutdown failed: a red, though the
+  // log carries the runner's genuine line, so it is never read.
+  const both = setup();
+  const d = await lose(both.w, both.launcher, { ending: 'signalled-red' });
+  both.w.gh.logs.set(d.job.id, `${iso(T0)} ##[error]Process completed with exit code 1.\n${iso(T0)} ${SHUTDOWN}\n`);
+  complete(d.run);
+  await ticks(both.w, both.launcher, 6);
+  assert.deepEqual(reruns(both.w), []);
+  assert.deepEqual([rowOf(both.w, d.vm).rerun.state, rowOf(both.w, d.vm).rerun.reason, logReads(both.w)], ['dropped', 'not a lost runner', 0]);
+
+  const gone = setup(); // a log GitHub no longer has: no rerun, the reason says why
+  const c = await lose(gone.w, gone.launcher, { ending: 'signalled' });
+  gone.w.hooks.jobLog = async () => { throw Object.assign(new Error('HTTP 404 GET /logs: Not Found'), { status: 404 }); };
+  complete(c.run);
+  await ticks(gone.w, gone.launcher, 6);
+  assert.deepEqual(reruns(gone.w), []);
+  assert.deepEqual([rowOf(gone.w, c.vm).rerun.state, rowOf(gone.w, c.vm).rerun.reason], ['dropped', 'not a lost runner (its log unread)']);
+  await ticks(gone.w, gone.launcher, 12);
+  assert.equal(logReads(gone.w), 1, 'a dropped rerun is not read again');
+  assert.deepEqual(gone.launcher.errors, []);
+});
+
+for (const [what, failure] of [
+  ['a server error', () => Object.assign(new Error('HTTP 502'), { status: 502 })],
+  ['the rate limit', () => Object.assign(new Error('HTTP 403: API rate limit exceeded'), { status: 403 })],
+  ['a 429 with no rate-limit message', () => Object.assign(new Error('HTTP 429 GET /repos/o/r/actions/jobs/1/logs'), { status: 429 })],
+  ['a 408', () => Object.assign(new Error('HTTP 408 GET /repos/o/r/actions/jobs/1/logs'), { status: 408 })],
+  ['a timeout', () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })],
+]) {
+  test(`a log read that fails with ${what} leaves the rerun owed; the next read of the run reads the log again`, async () => {
+    const { w, launcher } = setup();
+    const { job, vm, run } = await lose(w, launcher, { ending: 'signalled' });
+    w.gh.logs.set(job.id, `${iso(T0)} ${SHUTDOWN}\n`);
+    w.hooks.jobLog = async () => { throw failure(); };
+    complete(run);
+    await ticks(w, launcher, 6);
+    assert.deepEqual([reruns(w), rowOf(w, vm).rerun.state, logReads(w)], [[], 'owed', 1]);
+    delete w.hooks.jobLog;
+    await ticks(w, launcher, 6);
+    assert.deepEqual(reruns(w), [`rerun job ${job.id}`]);
+    assert.deepEqual([rowOf(w, vm).rerun.state, logReads(w)], ['fired', 2]);
+  });
+}
 
 test('a job whose gate step failed before the preemption is not rerun, though the preemption cut a later step short', async () => {
   const { w, launcher } = setup();
@@ -373,13 +456,45 @@ test('lostRunner: a step cancelled inside the notice before GCE\'s record is a l
   assert.equal(lostRunner({ completed_at: '2026-11-19T23:05:01Z', steps: [step('cancelled', '2026-11-19T23:05:00Z')] }, at), false, 'cancelled five minutes before');
 });
 
-test('lostRunner: only a failed step timed before the preemption vetoes; one with no time leaves the loss signals to decide', () => {
+test('lostRunner: only a failed step timed before the preemption stands against a loss; one with no time leaves the loss signals to decide', () => {
   const at = T0;
   const failed = (completed_at) => ({ name: 'gate', status: 'completed', conclusion: 'failure', ...(completed_at ? { completed_at } : {}) });
   const unfinished = { name: 'upload', status: 'in_progress', conclusion: null };
-  assert.equal(lostRunner({ steps: [failed(iso(at - 1000)), unfinished] }, at), false, 'a red before the preemption');
+  assert.equal(lostRunner({ steps: [failed(iso(at - 31_000)), unfinished] }, at), false, 'a red before the notice');
+  assert.equal(lostRunner({ steps: [failed(iso(at - 1000)), unfinished] }, at), null, 'a red inside the notice, nothing cancelled: its log decides');
   assert.equal(lostRunner({ steps: [failed(null), unfinished] }, at), true, 'no time on the failed step: the unfinished step decides');
   assert.equal(lostRunner({ steps: [failed(null)], completed_at: iso(at + 5000) }, at), true, 'no time: the job\'s late end decides');
   assert.equal(lostRunner({ steps: [failed(null)], completed_at: iso(at - 5000) }, at), false, 'no time, and the job ended before');
   assert.equal(lostRunner({ steps: [failed(iso(at + 5000))], completed_at: iso(at + 5000) }, at), true, 'failed by the shutdown');
+});
+
+// The second GCE preemption shape seen in production (2026-12-02): two VMs in one zone preempted together, GCE's
+// records at 16:00:59.874 and 16:01:00.930; one job ran 16:00:14-16:00:49, its checkout failed at 16:00:48, nothing was
+// cancelled, and its log ended on the runner's shutdown line.
+test('lostRunner: a failure inside the notice with nothing cancelled is left to the log (null); the other shapes are not', () => {
+  const step = (conclusion, completed_at) => ({ name: 's', status: 'completed', conclusion, completed_at });
+  const job = (...list) => ({ started_at: '2026-12-02T16:00:14Z', completed_at: '2026-12-02T16:00:49Z', steps: list });
+  const closing = { name: 'Complete job', status: 'completed', conclusion: 'success', completed_at: '2026-12-02T16:00:48Z' };
+  // Its steps as GitHub listed them, the dozen skipped after the checkout folded into two.
+  const checkout = job(step('success', '2026-12-02T16:00:19Z'), step('skipped', '2026-12-02T16:00:19Z'), step('failure', '2026-12-02T16:00:48Z'),
+    step('skipped', '2026-12-02T16:00:48Z'), step('skipped', '2026-12-02T16:00:48Z'), closing);
+  for (const record of ['2026-12-02T16:00:59.874Z', '2026-12-02T16:01:00.930Z']) assert.equal(lostRunner(checkout, Date.parse(record)), null, record);
+  const at = Date.parse('2026-12-02T16:01:00.930Z');
+  // A red the shutdown followed: the log, whatever it says, is never asked.
+  assert.equal(lostRunner(job(step('failure', '2026-12-02T16:00:36Z'), step('failure', '2026-12-02T16:00:51Z'), closing), at), false, 'a test failed, then the shutdown failed the upload: two failures');
+  assert.equal(lostRunner(job(step('failure', '2026-12-02T16:00:36Z'), step('success', '2026-12-02T16:00:51Z'), closing), at), false, 'a step ran after the failure');
+  assert.equal(lostRunner(job(step('failure', '2026-12-02T16:00:48Z'), { name: 'upload', status: 'in_progress', conclusion: null }), at), null, 'a step left unfinished after it: the log decides');
+  assert.equal(lostRunner(job(step('failure', '2026-12-02T16:00:30Z'), step('failure', '2026-12-02T16:00:48Z')), at), false, 'a failure before the notice is a red, whatever the log says');
+  assert.equal(lostRunner(job(step('failure', '2026-12-02T16:00:48Z'), step('cancelled', '2026-12-02T16:00:49Z')), at), true, 'a cancel inside the notice decides without the log');
+  assert.equal(lostRunner({ ...job(step('failure', '2026-12-02T16:01:01Z')), completed_at: '2026-12-02T16:01:01Z' }, at), true, 'a failure, and the job\'s end, after the record are the shutdown\'s');
+});
+
+test('shutdownSignalled: the runner\'s own error line, anywhere in the log; never a step\'s output quoting it', () => {
+  const t = '2026-12-02T16:00:48.6123456Z';
+  assert.equal(shutdownSignalled(`${t} ##[group]Run actions/checkout@v4\r\n${t} ${SHUTDOWN}\r\n`), true, 'at the end, CRLF');
+  assert.equal(shutdownSignalled(`\uFEFF${t} ${SHUTDOWN}`), true, 'the first line, after the byte-order mark');
+  assert.equal(shutdownSignalled(`${t} AssertionError: expected "The runner has received a shutdown signal." to be logged\n`), false);
+  assert.equal(shutdownSignalled(`${t} ##[error]Process completed with exit code 1.\n`), false);
+  assert.equal(shutdownSignalled(''), false);
+  assert.equal(shutdownSignalled(null), false);
 });
