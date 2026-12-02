@@ -734,6 +734,39 @@ test('review 6: the job a runner held is found when its run began long before th
   assert.deepEqual(idName(only(rows(w)).job), { id: job.id, name: 'ci / late' });
 });
 
+// The created-since listing can come back empty for runs that exist (GitHub's Actions incident of 2026-12-02, as the
+// status-filtered ones did); the newest page of all runs covers it, so the row still gets the job its runner held.
+test('the job a runner held is found on the newest page of all runs when the created-since listing misses its run', async () => {
+  const { w, launcher } = setup();
+  w.github.runsCreatedSince = async () => [];
+  const job = w.sim.queue(SBX, L(4), { name: 'ci / unlisted' });
+  await launcher.tick();
+  const [name] = vms(w);
+  w.sim.boot(SBX, name);
+  w.sim.take(SBX, name, job);
+  w.sim.finish(SBX, name, job); // never seen running: only the lookup can name it
+  w.advance(MIN);
+  await launcher.tick();
+  w.advance(MIN);
+  await launcher.tick();
+  assert.deepEqual(idName(only(rows(w)).job), { id: job.id, name: 'ci / unlisted' });
+});
+
+test('the newest page of all runs is not read when the created-since listing holds the runner\'s run', async () => {
+  const { w, launcher } = setup();
+  const job = w.sim.queue(SBX, L(4), { name: 'ci / listed' });
+  await launcher.tick();
+  const [name] = vms(w);
+  w.sim.boot(SBX, name);
+  w.sim.take(SBX, name, job);
+  w.sim.finish(SBX, name, job);
+  let covers = 0;
+  w.github.recentRuns = async () => { covers += 1; return []; };
+  const found = await launcher.jobOf({ jobs: [] }, only(rows(w)));
+  assert.deepEqual(idName(found), { id: job.id, name: 'ci / listed' });
+  assert.equal(covers, 0);
+});
+
 test('review 7: with GCE\'s operation history unreadable, a vanished VM\'s row waits; it is classified once history reads', async () => {
   const { w, launcher } = setup();
   const job = w.sim.queue(SBX, L(4));
@@ -1339,4 +1372,39 @@ test('a run listed both queued and in progress (it started between the two listi
   };
   const out = await launcher.tick();
   assert.equal(out.launched.length, 2);
+});
+
+// The status-filtered run listings can come back empty while runs are queued (a GitHub Actions incident: both answered
+// no runs, the unfiltered listing held them queued, and every tick saw no demand). The newest page of all runs covers it.
+test('runs the status-filtered listings miss are found on the newest page of all runs, and their queued jobs launch', async () => {
+  const { w, launcher } = setup();
+  const a = w.sim.queue(SBX, L(4), { name: 'a' });
+  const done = w.sim.queue(SBX, L(2), { name: 'old' });
+  w.gh.runs.find((r) => r.id === done.run_id).status = 'completed'; // its job still reads queued: only a run kept is read
+  w.github.runsByStatus = async () => [];
+  const read = [];
+  const listJobs = w.github.listJobs;
+  w.github.listJobs = async (repo, id) => { read.push(id); return listJobs(repo, id); };
+  const out = await launcher.tick();
+  assert.equal(out.launched.length, 1);
+  assert.deepEqual(read, [a.run_id]);
+});
+
+test('a failed read of the newest page leaves the filtered listings standing', async () => {
+  const { w, launcher } = setup();
+  w.sim.queue(SBX, L(4), { name: 'a' });
+  w.github.recentRuns = async () => { throw new Error('502 Bad Gateway'); };
+  const out = await launcher.tick();
+  assert.equal(out.launched.length, 1);
+});
+
+test('a run on the newest page and in a filtered listing is kept as its newest attempt', async () => {
+  const { w, launcher } = setup();
+  const a = w.sim.queue(SBX, L(4), { name: 'a' });
+  const run = w.gh.runs.find((r) => r.id === a.run_id);
+  run.run_attempt = 2;
+  w.github.recentRuns = async () => [{ ...run, run_attempt: 1 }]; // read in parallel, before the rerun showed
+  const prep = { time: (_name, f) => f() };
+  const runs = await launcher.readRepo(SBX, prep).runs;
+  assert.deepEqual(runs.map((r) => [r.id, r.attempt]), [[a.run_id, 2]]);
 });

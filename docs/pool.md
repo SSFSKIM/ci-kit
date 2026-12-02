@@ -224,7 +224,9 @@ GitHub. A tick:
    event and raises one `ci-kit-alert` issue per repo, deduplicated while open. An unreadable run list launches nothing
    but does not trigger a drain, while a readable run list is still checked when its jobs cannot be read; private repos are unchanged. This checks the tick's snapshot, not a runner's job admission, and
    does not guard persistent Mac runners. It reads the repo's
-   `ci-kit-gce-*` runners and then its queued and in-progress runs and their jobs; the ledger's last 26 h on every
+   `ci-kit-gce-*` runners and then its queued and in-progress runs (the two status-filtered listings, joined with the
+   queued and in-progress runs on the newest page of all runs, since a filtered listing has answered empty while runs
+   were queued) and their jobs; the ledger's last 26 h on every
    open ledger issue (below) and then the `ci-kit=gce` instances and disks; the images; and, once the runners and
    instances are in, `ci-kit/job` of each VM whose runner is not busy;
 3. launches one VM per queued pool job not covered by an unclaimed VM, oldest job first, while the vCPUs in flight
@@ -531,11 +533,18 @@ at most, the least recently read first; what is left waits for the next tick), a
 failed in the attempt the lost job ran in, below its third attempt, in a repo still served and (for a public repo)
 for an event served, and the job failed because its runner was lost: GitHub never heard one of its steps end (a VM
 gone outright, as MAWS run 44468141412's), or the runner cancelled a step inside GCE's 30 s notice before its record
-of the preemption (what a GCE preemption looks like in production: the guest's shutdown stops the runner, and the job
-ends seconds before the record, as MAWS runs 44605433018's and 44635029958's did), or the job ended at or after that
-record. A job with a step that failed on its own first is a red, not a loss, even when the preemption cut a later
-step (an upload) short: a failure before the record, or before the notice when the runner was stopped inside it
-(inside the notice the shutdown itself can fail a step). It
+of the preemption (the usual GCE preemption in production: the guest's shutdown stops the runner, and the job ends
+seconds before the record, as MAWS runs 44605433018's and 44635029958's did), or the job ended at or after that
+record, or its log shows the runner was stopped (the second shape production showed, on 2026-12-02: the shutdown
+failed a checkout about 12 s before the record and the job ended a second later, the runner cancelling nothing). The
+launcher reads a job's log (one REST call) only when its steps leave the answer to it: its one failed step failed
+inside the notice, no step ran after it but the runner's own `Complete job`, and none was cancelled. It then counts the
+job lost when the log carries the runner's own `##[error]The runner has received a shutdown signal.` line. A read that
+fails transiently leaves the rerun owed; a log GitHub refuses (404 or 410: gone) reruns nothing (`not a lost runner
+(its log unread)`). A job with a step that failed on its own first is a red, not a loss, even when the preemption cut
+a later step (an upload) short, whatever its log says: a failure before the notice, a failure inside it with nothing
+cancelled and another step failed or succeeded after it, or one inside it before the record when nothing shows the
+runner was stopped (inside the notice the shutdown itself can fail a step). It
 reruns the job (POST `actions/jobs/<id>/rerun`, which also reruns the jobs that need it), or the run's failed jobs
 when several of its jobs were lost (`rerun fired`); otherwise it reruns nothing (`rerun dropped`, with the reason in
 the row's JSON). Since a fired rerun moves the run to its next attempt, no attempt is rerun twice, and an attempt

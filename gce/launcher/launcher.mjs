@@ -21,7 +21,7 @@ import { queuedPoolJobs } from '../../pool/agent/logic.mjs';
 import {
   allocationId, repoLabel, planLaunches, runnersNeverOnline, quotaBlocks, insertOutcome, walkPlacements, stockoutMemory,
   jitRequest, reviewInstances, reviewRows, orphanRunners, reportable, claimedInstances,
-  raceAttempts, walkRecord, unsettledInsert, quotaMetric, lostRunner, RACE_AFTER_MS,
+  raceAttempts, walkRecord, unsettledInsert, quotaMetric, lostRunner, shutdownSignalled, RACE_AFTER_MS,
 } from './logic.mjs';
 import { planPrelaunches } from './prelaunch.mjs';
 import { createPreparation } from './preparation.mjs';
@@ -257,15 +257,33 @@ export class Launcher {
   // running ones, so a run that starts between the two listings is in the second (listed at once, each could miss it),
   // and a run in both is read once. The runs stand without their jobs: the public guard reads them even when a job read
   // fails. A failed read resolves to null (visible: to the error), logged.
+  // The newest page of all runs is read beside the two filtered listings and its queued and in-progress runs joined to
+  // theirs: in a GitHub Actions incident both filtered listings answered no runs while the unfiltered one held them
+  // queued, and the pool sat idle. It keeps only the statuses the filtered listings ask for (a requested or pending run
+  // has no job queued yet, a waiting run awaits a deployment approval, and the public guard reads every run kept).
   readRepo(repo, preparation) {
     const visible = preparation.time('github.getRepo', () => this.gh.getRepo(repo), { repo }).then((r) => r.private === true, (err) => err);
     const runners = this.listRunners(repo, preparation);
     const listed = runners.then(async (mine) => {
       if (!mine) return null;
       try {
-        const both = [...(await preparation.time('github.runs.queued', () => this.gh.runsByStatus(repo, 'queued'), { repo })),
-          ...(await preparation.time('github.runs.in_progress', () => this.gh.runsByStatus(repo, 'in_progress'), { repo }))];
-        return [...new Map(both.map((run) => [run.id, run])).values()]; // one that started between is in both
+        const [filtered, recent] = await Promise.all([
+          (async () => [...(await preparation.time('github.runs.queued', () => this.gh.runsByStatus(repo, 'queued'), { repo })),
+            ...(await preparation.time('github.runs.in_progress', () => this.gh.runsByStatus(repo, 'in_progress'), { repo }))])(),
+          // A failed cover read leaves the filtered listings standing: it is a cover, not the source.
+          preparation.time('github.runs.recent', () => this.gh.recentRuns(repo), { repo }).catch((err) => {
+            this.log(`recent runs of ${repo}: ${err.message}`);
+            return [];
+          }),
+        ]);
+        // A run in several listings (one that started between them, or on the cover page too) is read once, as its
+        // newest attempt: the cover page is read in parallel and can hold an attempt a filtered listing has moved past.
+        const byId = new Map();
+        for (const run of [...recent.filter((r) => r.status === 'queued' || r.status === 'in_progress'), ...filtered]) {
+          const had = byId.get(run.id);
+          if (!had || (run.run_attempt ?? 1) >= (had.run_attempt ?? 1)) byId.set(run.id, run);
+        }
+        return [...byId.values()];
       } catch (err) {
         this.log(`runs of ${repo}: ${err.message}`);
         return null;
@@ -334,10 +352,24 @@ export class Launcher {
     if (hit) return jobRecord(hit);
     try {
       const since = new Date(Date.parse(row.at) - this.cfg.max_run_minutes * 60_000).toISOString();
-      for (const run of (await this.gh.runsCreatedSince(row.repo, since)).slice(0, 100)) {
-        const found = (await this.gh.listJobs(row.repo, run.id)).find((j) => j.runner_name === row.instance);
-        if (found) return jobRecord({ ...found, workflow: run.path });
-      }
+      const heldIn = async (runs) => {
+        for (const run of runs) {
+          const found = (await this.gh.listJobs(row.repo, run.id)).find((j) => j.runner_name === row.instance);
+          if (found) return jobRecord({ ...found, workflow: run.path });
+        }
+        return null;
+      };
+      const created = (await this.gh.runsCreatedSince(row.repo, since)).slice(0, 100);
+      const listed = await heldIn(created);
+      if (listed) return listed;
+      // Not there: the newest page of all runs, filtered here, its runs the listing lacks in the slots left (the filtered
+      // listing has answered empty for runs that existed, GitHub's Actions incident of 2026-12-02; readRepo's cover).
+      const ids = new Set(created.map((r) => r.id));
+      const recent = await this.gh.recentRuns(row.repo).catch((err) => {
+        this.log(`recent runs of ${row.repo}: ${err.message}`);
+        return [];
+      });
+      return await heldIn(recent.filter((r) => !ids.has(r.id) && Date.parse(r.created_at) >= Date.parse(since)).slice(0, 100 - created.length));
     } catch (err) {
       this.log(`job of ${row.instance}: ${err.message}`);
     }
@@ -947,11 +979,11 @@ export class Launcher {
   // allows only once the run has completed. Each run owed one is read (a conditional read, free while unchanged) at
   // the cadence above, the least recently read first, and once completed its rows are settled: a run that failed in
   // the attempt the job ran in, below the attempt cap, in a repo still served and for an event served, whose job
-  // failed because its runner was lost (logic.mjs lostRunner), is rerun: the one job (with the jobs that need it)
-  // when one is owed, its failed jobs when several are. Anything else is dropped with its reason. A fired rerun moves
-  // the run's attempt on, so no attempt is rerun twice whatever overlapping ticks or a restart do; a rerun GitHub
-  // refuses because the run is running again (another launcher's won) stays owed, and a later read settles it from
-  // the attempt it shows. A transient failure also leaves it owed; a row leaves the store's window 26 h after it ended.
+  // failed because its runner was lost (notLost), is rerun: the one job (with the jobs that need it) when one is
+  // owed, its failed jobs when several are. Anything else is dropped with its reason. A fired rerun moves the run's
+  // attempt on, so no attempt is rerun twice whatever overlapping ticks or a restart do; a rerun GitHub refuses
+  // because the run is running again (another launcher's won) stays owed, and a later read settles it from the
+  // attempt it shows. A transient failure also leaves it owed; a row leaves the store's window 26 h after it ended.
   async settleReruns(seen) {
     const runs = new Map();
     for (const r of seen.rowOf.values()) {
@@ -1010,7 +1042,7 @@ export class Launcher {
         const reason = job.run_attempt !== run.run_attempt ? `run ${id} is at attempt ${run.run_attempt}, the job ran in ${job.run_attempt}`
           : run.conclusion !== 'failure' ? `run ${id} ${run.conclusion}`
             : job.conclusion !== 'failure' ? `job ${job.conclusion}`
-              : !lostRunner(job, Date.parse(row.deleted)) ? 'not a lost runner' : null;
+              : await this.notLost(repo, job, Date.parse(row.deleted), go);
         if (reason) await drop(reason, [row]);
         else lost.push(row);
       }
@@ -1036,6 +1068,25 @@ export class Launcher {
       if (err === CUT) return CUT;
       this.log(`rerun of run ${id} in ${repo}: ${err.message}; owed still`);
     }
+  }
+
+  // Why a failed job's end was not its runner's loss (logic.mjs lostRunner), or null when it was. Its log is read only
+  // when only the log can tell. A read that fails transiently (no answer, a 5xx, a 408, a 429 or the rate limit)
+  // throws, leaving the rerun owed for the next read; one GitHub refuses (a 404 or 410: no log to read) proves nothing,
+  // so the job is not rerun.
+  async notLost(repo, job, preemptedAt, go) {
+    const lost = lostRunner(job, preemptedAt);
+    if (lost !== null) return lost ? null : 'not a lost runner';
+    go();
+    let log;
+    try {
+      log = await this.gh.jobLog(repo, job.id);
+    } catch (err) {
+      if (!err.status || err.status >= 500 || [408, 429].includes(err.status) || isRateLimited(err)) throw err;
+      this.log(`rerun: the log of ${job.name} (${job.id}) in ${repo} is unread: ${err.message}`);
+      return 'not a lost runner (its log unread)';
+    }
+    return shutdownSignalled(log) ? null : 'not a lost runner';
   }
 
   // ── the daily line ─────────────────────────────────────────────────────────────────────────────────────────────

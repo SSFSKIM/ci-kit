@@ -440,33 +440,54 @@ export function newestReadyImage(images, family) {
     .sort((a, b) => Date.parse(b.creationTimestamp) - Date.parse(a.creationTimestamp))[0] ?? null;
 }
 
-// Whether a failed job's end was its runner's loss rather than its own failure. `preemptedAt` (ms) is the provider's
-// record of the preemption (GCE's operation, EC2's state transition), and a GCE record comes after the fact: the guest
-// is told to shut down, the runner is told to stop, and only then does the operation appear. The loss shows in one
-// of three ways:
+// Whether a failed job's end was its runner's loss rather than its own failure: true or false, or null when only the
+// job's log can tell, which the caller then reads (shutdownSignalled). `preemptedAt` (ms) is the provider's record of
+// the preemption (GCE's operation, EC2's state transition), and a GCE record comes after the fact: the guest is told to
+// shut down, the runner is told to stop, and only then does the operation appear. The loss shows in one of four ways:
 // - a step GitHub never heard end (a runner lost outright: MAWS run 44468141412's job, its running step left without
 //   a conclusion; every EC2 interruption);
-// - a step the runner cancelled inside GCE's 30 s notice before the record (every GCE preemption seen in production:
-//   MAWS runs 44605433018 and 44635029958 on 2026-11-19, their running steps cancelled 13 and 11 s before it and
-//   their jobs ended 11 and 10 s before it);
+// - a step the runner cancelled inside GCE's 30 s notice before the record (the first GCE preemption shape seen in
+//   production: MAWS runs 44605433018 and 44635029958 on 2026-11-19, their running steps cancelled 13 and 11 s before
+//   it and their jobs ended 11 and 10 s before it);
+// - a step that failed inside the notice with none cancelled, and the runner's shutdown-signal line in the job's log
+//   (the second shape seen in production, two VMs preempted together on 2026-12-02: the shutdown failed one job's
+//   checkout about 12 s before the record and the job ended a second later, its runner cancelling nothing, every later
+//   step skipped but its own closing "Complete job"). Its steps read the same as a red inside the notice; only the log
+//   tells the two apart, and only when that failure could be the shutdown's: the job's one failed step, the last that
+//   ran. A failure with another step failed or succeeded after it is a red the shutdown may have followed (an always()
+//   upload it cut short), whatever the log says;
 // - the job's end at or after the record (a guest's shutdown failing the running step as the VM went: sandbox run
 //   38927837115).
 // A step that failed on its own first is a real red, whatever the preemption cut short afterwards (an artifact
-// upload, say), so it vetoes: one that ended before the record, or, when the runner was told to stop, before the
-// notice, since inside it the shutdown can fail a step before the runner hears of it (44635029958's static-local:
-// setup-go's tar killed 24 s before the record, 13 s before the cancel). A failed step with no time says nothing
-// either way. GitHub's times are whole seconds, rounded down, so an end in the second its VM was preempted reads as
-// before it: the doubt goes to no rerun.
+// upload, say), so it vetoes: one that ended before the notice, or before the record unless the runner was told to
+// stop (a step cancelled inside the notice, or the line in the log), since inside the notice the shutdown can fail a
+// step before the runner hears of it (44635029958's static-local: setup-go's tar killed 24 s before the record, 13 s
+// before the cancel). A failed step with no time says nothing either way. GitHub's times are whole seconds, rounded
+// down, so an end in the second its VM was preempted reads as before it: the doubt goes to no rerun.
 export const SHUTDOWN_NOTICE_MS = 30_000;
 export function lostRunner(job, preemptedAt) {
   const steps = job.steps ?? [];
   const ended = (conclusion) => steps.filter((step) => step.conclusion === conclusion && step.completed_at != null).map((step) => Date.parse(step.completed_at));
   const notice = preemptedAt - SHUTDOWN_NOTICE_MS;
+  const failed = ended('failure');
   const stopped = ended('cancelled').some((at) => at >= notice);
-  if (ended('failure').some((at) => at < (stopped ? notice : preemptedAt))) return false;
+  if (failed.some((at) => at < notice)) return false;
+  if (!stopped && failed.some((at) => at < preemptedAt)) return interrupted(steps) ? null : false;
   if (stopped || steps.some((step) => step.conclusion == null)) return true;
   return job.completed_at != null && Date.parse(job.completed_at) >= preemptedAt;
 }
+
+// Whether a job's steps end the way a shutdown cuts them: one failed step, and none after it run (succeeded or failed)
+// but the runner's own closing step, which reports success even then.
+function interrupted(steps) {
+  const failed = steps.flatMap((step, i) => (step.conclusion === 'failure' ? [i] : []));
+  return failed.length === 1 && steps.slice(failed[0] + 1).every((step) => !['success', 'failure'].includes(step.conclusion) || step.name === 'Complete job');
+}
+
+// Whether a job's log carries the runner's own line on a shutdown signal (`<time> ##[error]The runner has received a
+// shutdown signal. …`, at the log's end); a step's output quoting the words is not it.
+const SHUTDOWN_LINE = /^\uFEFF?(?:\d{4}-\d\d-\d\dT[\d:.]+Z )?##\[error\]The runner has received a shutdown signal\./m;
+export const shutdownSignalled = (log) => SHUTDOWN_LINE.test(log ?? '');
 
 // What to do with each ci-kit=gce instance (spec §3a Cleanup). runnersOf(view) → Map runner name → runner for the
 // instance's repo, or undefined when that listing failed or the repo is unknown: then only the stopped and overage
