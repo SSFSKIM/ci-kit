@@ -23,7 +23,7 @@ export async function findRun({ gh, repo, commit, caller, ref, pacer, now, sleep
     await sleep(Math.min(pacer.wait(everyMs), deadline - now()));
     const held = pacer.heldMs();
     try {
-      const runs = await pacer.read(() => gh.runsForCommit(repo, commit), { onLimited: onHidden });
+      const runs = await pacer.read(() => runsOf(gh, repo, commit), { onLimited: onHidden });
       const run = runs.find((r) => r.event === 'push' && r.path === caller);
       if (run) return { run };
     } catch (e) {
@@ -37,4 +37,13 @@ export async function findRun({ gh, repo, commit, caller, ref, pacer, now, sleep
     }
   }
   return { error: `no run of ${caller} appeared within ${deadlineMs / 60_000} min of the push to ${ref}` };
+}
+
+// The commit's runs: its filtered listing, and the newest unfiltered page filtered here. GitHub's filtered listings have
+// answered empty for runs that existed (the Actions incident of 2026-12-02: `?head_sha=` among them, so ci-gate gave up
+// on runs that had started and went on green); a push's run is among the newest, so the one page covers it. The cover
+// failing leaves the filtered listing standing.
+async function runsOf(gh, repo, commit) {
+  const [byCommit, recent] = await Promise.all([gh.runsForCommit(repo, commit), gh.recentRuns(repo).catch(() => [])]);
+  return [...byCommit, ...recent.filter((r) => r.head_sha === commit)];
 }

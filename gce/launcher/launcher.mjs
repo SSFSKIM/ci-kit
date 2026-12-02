@@ -352,7 +352,18 @@ export class Launcher {
     if (hit) return jobRecord(hit);
     try {
       const since = new Date(Date.parse(row.at) - this.cfg.max_run_minutes * 60_000).toISOString();
-      for (const run of (await this.gh.runsCreatedSince(row.repo, since)).slice(0, 100)) {
+      // The filtered listing, covered by the newest unfiltered page filtered here (an empty filtered listing for runs that
+      // existed, GitHub's Actions incident of 2026-12-02; readRepo's cover), each run once, newest first.
+      const [created, recent] = await Promise.all([
+        this.gh.runsCreatedSince(row.repo, since),
+        this.gh.recentRuns(row.repo).catch((err) => {
+          this.log(`recent runs of ${row.repo}: ${err.message}`);
+          return [];
+        }),
+      ]);
+      const byId = new Map([...created, ...recent.filter((r) => Date.parse(r.created_at) >= Date.parse(since))].map((run) => [run.id, run]));
+      const runs = [...byId.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+      for (const run of runs.slice(0, 100)) {
         const found = (await this.gh.listJobs(row.repo, run.id)).find((j) => j.runner_name === row.instance);
         if (found) return jobRecord({ ...found, workflow: run.path });
       }

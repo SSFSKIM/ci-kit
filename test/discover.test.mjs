@@ -31,6 +31,8 @@ function harness(script, { cores = [] } = {}) {
       return s.runs;
     },
     rateLimit: async () => cores.shift() ?? { remaining: 4999, reset: 0 },
+    // The cover page: the same poll's `recent`, or nothing.
+    recentRuns: async () => script[Math.min(i, script.length) - 1]?.recent ?? [],
   };
   const now = () => clock;
   const sleep = async (ms) => { sleeps.push(ms); clock += ms; };
@@ -54,6 +56,22 @@ test('the run is found at the normal 5 s pace while the budget is healthy', asyn
   assert.deepEqual(h.sleeps, [5000, 5000]);
   assert.deepEqual(h.lines, []);
   assert.deepEqual(h.notes, []);
+});
+
+// GitHub's `?head_sha=` listing has answered empty for a run that had started (the Actions incident of 2026-12-02); the
+// newest page of all runs, filtered by commit here, finds it, and a newer run of another commit there is not taken.
+test('a run the commit-filtered listing misses is found on the newest page of all runs', async () => {
+  const other = { ...RUN, id: 10, head_sha: 'def' };
+  const mine = { ...RUN, head_sha: 'abc' };
+  const h = harness([{ runs: [], recent: [other], remaining: 4000 }, { runs: [], recent: [other, mine], remaining: 4000 }]);
+  assert.deepEqual(await findRun(h.opts), { run: mine });
+  assert.equal(h.polls(), 2);
+});
+
+test('a failed read of the newest page leaves the commit-filtered listing standing', async () => {
+  const h = harness([{ runs: [RUN], remaining: 4000 }]);
+  h.opts.gh.recentRuns = async () => { throw new Error('502 Bad Gateway'); };
+  assert.deepEqual(await findRun(h.opts), { run: RUN });
 });
 
 test('a run GitHub creates minutes late is still found, with one note after the first minute', async () => {
