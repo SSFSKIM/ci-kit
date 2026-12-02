@@ -391,7 +391,7 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
         restoreList = async () => {
           try { if (changed) await place(original); }
           catch (error) { annotation('warning', `ci-kit setup: ${shown} could not be put back as it was, and names its mirrors in the order this step left: ${error.message}`); }
-          finally { if (staging) await rm(staging, { recursive: true, force: true }); }
+          finally { if (staging) await rm(staging, { recursive: true, force: true }).catch(() => {}); }
         };
         const switchTo = (order) => place(mirrorListText(order)).then(() => true, (error) => {
           annotation('warning', `ci-kit setup: ${shown} could not be changed, and is as it was (${error.message}); the install downloads what is left`);
@@ -435,8 +435,8 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
             continue;
           }
           // Every try spent. What each finished does not say which mirror is fastest (one can finish a file another had
-          // nearly fetched), so the install takes the rest from the list as it was.
-          annotation('warning', `ci-kit setup: ${slow}. Every mirror tried was slow, so the install downloads the other ${rest.length} files (${megabytes(bytesOf(rest))} MB) with no bound, from ${shown} as it was`);
+          // nearly fetched), so the install takes the rest from the list as it was (restoreList).
+          annotation('warning', `ci-kit setup: ${slow}. Every mirror tried was slow, so ${shown} is put back as it was, and the install downloads the other ${rest.length} files (${megabytes(bytesOf(rest))} MB) with no bound`);
           return;
         }
       }

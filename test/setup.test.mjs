@@ -748,7 +748,7 @@ test('a download slow from every mirror tried leaves the rest to the install wit
     assert.equal(aptInstall(f).mirrors, MIRRORS);
     assert.equal([...r.stdout.matchAll(/::warning::.*is put first/g)].length, 2);
     assert.match(r.stdout, /::warning::ci-kit setup: apt's download from second\.example is slow: in 90 s it finished 60\.0 MB/);
-    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from third\.example is slow: in 60 s it finished 20\.0 MB, and 6 of 10 files \(120\.0 of 200\.0 MB\) are done\. Every mirror tried was slow, so the install downloads the other 4 files \(80\.0 MB\) with no bound, from \S+apt-mirrors\.txt as it was/);
+    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from third\.example is slow: in 60 s it finished 20\.0 MB, and 6 of 10 files \(120\.0 of 200\.0 MB\) are done\. Every mirror tried was slow, so \S+apt-mirrors\.txt is put back as it was, and the install downloads the other 4 files \(80\.0 MB\) with no bound/);
     assert.equal(listWrites(f).length, 3, 'two switches and the list put back, before the install');
     assert.equal(readFileSync(join(f.root, 'apt-mirrors.txt'), 'utf8'), MIRRORS);
     if (aptError) {
