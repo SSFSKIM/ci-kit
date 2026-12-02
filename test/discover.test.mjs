@@ -68,6 +68,28 @@ test('a run the commit-filtered listing misses is found on the newest page of al
   assert.equal(h.polls(), 2);
 });
 
+test('the newest page is not read when the commit-filtered listing shows the run', async () => {
+  const h = harness([{ runs: [RUN], remaining: 4000 }]);
+  let covers = 0;
+  h.opts.gh.recentRuns = async () => { covers += 1; return []; };
+  assert.deepEqual(await findRun(h.opts), { run: RUN });
+  assert.equal(covers, 0);
+});
+
+test('a rate-limited read of the newest page is waited out, not taken for an empty page', async () => {
+  const reset = 20 * 60;
+  const mine = { ...RUN, head_sha: 'abc' };
+  const h = harness([{ runs: [], remaining: 4000 }]);
+  const answers = [
+    () => { throw new GitHubError(403, 'HTTP 403 GET /repos/o/r/actions/runs: API rate limit exceeded', { remaining: 0, reset, retryAfter: null }); },
+    () => [mine],
+  ];
+  h.opts.gh.recentRuns = async () => answers.shift()();
+  assert.deepEqual(await findRun(h.opts), { run: mine });
+  assert.deepEqual(h.lines, ['THROTTLE remaining=0 until=1970-01-01T00:20:00Z']);
+  assert.equal(h.polls(), 1);
+});
+
 test('a failed read of the newest page leaves the commit-filtered listing standing', async () => {
   const h = harness([{ runs: [RUN], remaining: 4000 }]);
   h.opts.gh.recentRuns = async () => { throw new Error('502 Bad Gateway'); };

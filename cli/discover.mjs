@@ -1,5 +1,6 @@
 // Finding the run a ci-gate push started: poll the runs of the nonce commit until the caller workflow's push run shows.
 // The listing is conditional, so polls that find nothing new are free 304s; the pace still yields to a low budget.
+import { isRateLimited } from '../lib/github.mjs';
 import { BudgetExhausted } from './pace.mjs';
 
 // GitHub has created a push's run minutes late (2026-10-21, 2026-11-04), and giving up deletes the ref, which turns the
@@ -23,8 +24,9 @@ export async function findRun({ gh, repo, commit, caller, ref, pacer, now, sleep
     await sleep(Math.min(pacer.wait(everyMs), deadline - now()));
     const held = pacer.heldMs();
     try {
-      const runs = await pacer.read(() => runsOf(gh, repo, commit), { onLimited: onHidden });
-      const run = runs.find((r) => r.event === 'push' && r.path === caller);
+      const ours = (r) => r.event === 'push' && r.path === caller;
+      const run = (await pacer.read(() => gh.runsForCommit(repo, commit), { onLimited: onHidden })).find(ours)
+        ?? (await pacer.read(() => coverOf(gh, repo, commit), { onLimited: onHidden })).find(ours);
       if (run) return { run };
     } catch (e) {
       if (e instanceof BudgetExhausted) return { error: `${e.message}; could not look for the run of ${ref}`, runMayExist: true };
@@ -39,11 +41,15 @@ export async function findRun({ gh, repo, commit, caller, ref, pacer, now, sleep
   return { error: `no run of ${caller} appeared within ${deadlineMs / 60_000} min of the push to ${ref}` };
 }
 
-// The commit's runs: its filtered listing, and the newest unfiltered page filtered here. GitHub's filtered listings have
-// answered empty for runs that existed (the Actions incident of 2026-12-02: `?head_sha=` among them, so ci-gate gave up
-// on runs that had started and went on green); a push's run is among the newest, so the one page covers it. The cover
-// failing leaves the filtered listing standing.
-async function runsOf(gh, repo, commit) {
-  const [byCommit, recent] = await Promise.all([gh.runsForCommit(repo, commit), gh.recentRuns(repo).catch(() => [])]);
-  return [...byCommit, ...recent.filter((r) => r.head_sha === commit)];
+// The commit's runs on the newest page of all runs, read when its filtered listing shows none: GitHub's filtered
+// listings have answered empty for runs that existed (the Actions incident of 2026-12-02: `?head_sha=` among them, so
+// ci-gate gave up on runs that had started and went on green), and a push's run is among the newest. A rate limit is the
+// pacer's to wait out; any other failure is an empty page, leaving the filtered listing's answer standing.
+async function coverOf(gh, repo, commit) {
+  try {
+    return (await gh.recentRuns(repo)).filter((r) => r.head_sha === commit);
+  } catch (e) {
+    if (isRateLimited(e)) throw e;
+    return [];
+  }
 }

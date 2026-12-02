@@ -752,6 +752,21 @@ test('the job a runner held is found on the newest page of all runs when the cre
   assert.deepEqual(idName(only(rows(w)).job), { id: job.id, name: 'ci / unlisted' });
 });
 
+test('the newest page of all runs is not read when the created-since listing holds the runner\'s run', async () => {
+  const { w, launcher } = setup();
+  const job = w.sim.queue(SBX, L(4), { name: 'ci / listed' });
+  await launcher.tick();
+  const [name] = vms(w);
+  w.sim.boot(SBX, name);
+  w.sim.take(SBX, name, job);
+  w.sim.finish(SBX, name, job);
+  let covers = 0;
+  w.github.recentRuns = async () => { covers += 1; return []; };
+  const found = await launcher.jobOf({ jobs: [] }, only(rows(w)));
+  assert.deepEqual(idName(found), { id: job.id, name: 'ci / listed' });
+  assert.equal(covers, 0);
+});
+
 test('review 7: with GCE\'s operation history unreadable, a vanished VM\'s row waits; it is classified once history reads', async () => {
   const { w, launcher } = setup();
   const job = w.sim.queue(SBX, L(4));
