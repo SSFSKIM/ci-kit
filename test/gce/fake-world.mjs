@@ -164,6 +164,7 @@ export function world({ start, repos = { 'SSFSKIM/ci-kit-sandbox': { private: tr
       return runnersOf(repo).map((r) => ({ ...r }));
     },
     runsByStatus: async (repo, status) => gh.runs.filter((r) => r.repo === repo && r.status === status).map((r) => ({ ...r })),
+    recentRuns: async (repo) => gh.runs.filter((r) => r.repo === repo).reverse().slice(0, 100).map((r) => ({ ...r })),
     listJobs: async (repo, id) => gh.jobs.filter((j) => j.run_id === id).map((j) => ({ ...j, labels: [...j.labels] })),
     runsCreatedSince: async (repo, iso) => gh.runs.filter((r) => r.repo === repo && r.created_at >= iso).map((r) => ({ ...r })),
     // A run and a job as GitHub reports them (`run_attempt` 1 unless set). A rerun, of one job or of a run's failed

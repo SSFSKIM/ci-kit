@@ -224,7 +224,9 @@ GitHub. A tick:
    event and raises one `ci-kit-alert` issue per repo, deduplicated while open. An unreadable run list launches nothing
    but does not trigger a drain, while a readable run list is still checked when its jobs cannot be read; private repos are unchanged. This checks the tick's snapshot, not a runner's job admission, and
    does not guard persistent Mac runners. It reads the repo's
-   `ci-kit-gce-*` runners and then its queued and in-progress runs and their jobs; the ledger's last 26 h on every
+   `ci-kit-gce-*` runners and then its queued and in-progress runs (the two status-filtered listings, joined with the
+   queued and in-progress runs on the newest page of all runs, since a filtered listing has answered empty while runs
+   were queued) and their jobs; the ledger's last 26 h on every
    open ledger issue (below) and then the `ci-kit=gce` instances and disks; the images; and, once the runners and
    instances are in, `ci-kit/job` of each VM whose runner is not busy;
 3. launches one VM per queued pool job not covered by an unclaimed VM, oldest job first, while the vCPUs in flight

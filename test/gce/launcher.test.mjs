@@ -1340,3 +1340,19 @@ test('a run listed both queued and in progress (it started between the two listi
   const out = await launcher.tick();
   assert.equal(out.launched.length, 2);
 });
+
+// The status-filtered run listings can come back empty while runs are queued (a GitHub Actions incident: both answered
+// no runs, the unfiltered listing held them queued, and every tick saw no demand). The newest page of all runs covers it.
+test('runs the status-filtered listings miss are found on the newest page of all runs, and their queued jobs launch', async () => {
+  const { w, launcher } = setup();
+  const a = w.sim.queue(SBX, L(4), { name: 'a' });
+  const done = w.sim.queue(SBX, L(2), { name: 'old' });
+  w.gh.runs.find((r) => r.id === done.run_id).status = 'completed'; // its job still reads queued: only a run kept is read
+  w.github.runsByStatus = async () => [];
+  const read = [];
+  const listJobs = w.github.listJobs;
+  w.github.listJobs = async (repo, id) => { read.push(id); return listJobs(repo, id); };
+  const out = await launcher.tick();
+  assert.equal(out.launched.length, 1);
+  assert.deepEqual(read, [a.run_id]);
+});
