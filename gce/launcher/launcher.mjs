@@ -257,15 +257,33 @@ export class Launcher {
   // running ones, so a run that starts between the two listings is in the second (listed at once, each could miss it),
   // and a run in both is read once. The runs stand without their jobs: the public guard reads them even when a job read
   // fails. A failed read resolves to null (visible: to the error), logged.
+  // The newest page of all runs is read beside the two filtered listings and its queued and in-progress runs joined to
+  // theirs: in a GitHub Actions incident both filtered listings answered no runs while the unfiltered one held them
+  // queued, and the pool sat idle. It keeps only the statuses the filtered listings ask for (a requested or pending run
+  // has no job queued yet, a waiting run awaits a deployment approval, and the public guard reads every run kept).
   readRepo(repo, preparation) {
     const visible = preparation.time('github.getRepo', () => this.gh.getRepo(repo), { repo }).then((r) => r.private === true, (err) => err);
     const runners = this.listRunners(repo, preparation);
     const listed = runners.then(async (mine) => {
       if (!mine) return null;
       try {
-        const both = [...(await preparation.time('github.runs.queued', () => this.gh.runsByStatus(repo, 'queued'), { repo })),
-          ...(await preparation.time('github.runs.in_progress', () => this.gh.runsByStatus(repo, 'in_progress'), { repo }))];
-        return [...new Map(both.map((run) => [run.id, run])).values()]; // one that started between is in both
+        const [filtered, recent] = await Promise.all([
+          (async () => [...(await preparation.time('github.runs.queued', () => this.gh.runsByStatus(repo, 'queued'), { repo })),
+            ...(await preparation.time('github.runs.in_progress', () => this.gh.runsByStatus(repo, 'in_progress'), { repo }))])(),
+          // A failed cover read leaves the filtered listings standing: it is a cover, not the source.
+          preparation.time('github.runs.recent', () => this.gh.recentRuns(repo), { repo }).catch((err) => {
+            this.log(`recent runs of ${repo}: ${err.message}`);
+            return [];
+          }),
+        ]);
+        // A run in several listings (one that started between them, or on the cover page too) is read once, as its
+        // newest attempt: the cover page is read in parallel and can hold an attempt a filtered listing has moved past.
+        const byId = new Map();
+        for (const run of [...recent.filter((r) => r.status === 'queued' || r.status === 'in_progress'), ...filtered]) {
+          const had = byId.get(run.id);
+          if (!had || (run.run_attempt ?? 1) >= (had.run_attempt ?? 1)) byId.set(run.id, run);
+        }
+        return [...byId.values()];
       } catch (err) {
         this.log(`runs of ${repo}: ${err.message}`);
         return null;

@@ -51,3 +51,14 @@ test('writes are never conditional and carry a JSON body', async () => {
   assert.equal(sent[0].headers['content-type'], 'application/json');
   assert.deepEqual(JSON.parse(sent[0].body), { runner_group_id: 1, work_folder: '_work', name: 'ci-kit-pool-1-1', labels: ['self-hosted'] });
 });
+
+test('the newest page of all runs is one conditional request of the most GitHub gives at once', async () => {
+  const f = fakeFetch({ workflow_runs: [{ id: 2, status: 'queued' }] });
+  const queries = [];
+  const gh = createGitHub('t', { fetchImpl: (url, init) => { queries.push(new URL(url).search); return f.fetchImpl(url, init); } });
+  assert.deepEqual(await gh.recentRuns('o/r'), [{ id: 2, status: 'queued' }]);
+  assert.deepEqual(await gh.recentRuns('o/r'), [{ id: 2, status: 'queued' }]);
+  assert.deepEqual(f.seen, [['/repos/o/r/actions/runs', null], ['/repos/o/r/actions/runs', '"v1"']]);
+  assert.deepEqual(queries, ['?per_page=100', '?per_page=100']);
+  assert.equal(gh.stats().notModified, 1);
+});
