@@ -1,5 +1,6 @@
 # The provider-neutral preparation shared by the GCE and EC2 builders: Node 22 and 24 in the runner's tool cache
-# (22 also on the host), the kit's dependencies, the pool runner image, and the warmed caches.
+# (22 also on the host), the kit's dependencies, the pool runner image, the warmed caches, the per-repository job images
+# and each served repository's seed (pool/bake/seeds.mjs, best effort).
 # Sourced, not run: the builder has installed docker.io, git, jq, curl and xz-utils, checked the kit out at
 # /opt/ci-kit, and set CACHE. `step` is set as each part starts, for the builder's failure report. The builder also
 # defines warm_token for the multi-cloud bake's credential-free repository clones. A declaration's install warms

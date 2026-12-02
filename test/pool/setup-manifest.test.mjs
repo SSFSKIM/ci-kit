@@ -49,6 +49,13 @@ test('verification requires every declared apply, but accepts different image si
   }
   const changed=built(); changed.repos['owner/project'].setup_hash='f'.repeat(16);
   assert.throws(()=>api.verifyManifest(changed,pins),/manifest/);
+  // A seed's result travels in warm (pool/bake/seeds.mjs), so an orchestrator deployed before seeds accepts it too.
+  for (const seed of [{ok:true,bytes:1405000000},{ok:false}]) {
+    const seeded=built(); seeded.repos['owner/project'].warm.seed=seed;
+    assert.deepEqual(api.verifyManifest(seeded,pins),seeded);
+    const logs=[]; api.logRepoResults(seeded,m=>logs.push(m));
+    assert.match(logs[0],seed.ok?/; seed 1405000000 bytes$/:/; seed FAILED \(best effort\)$/);
+  }
 });
 
 test('cloud records contain only infrastructure pins and declared repository identities', () => {

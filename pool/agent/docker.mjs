@@ -27,11 +27,17 @@ export const GIT_ENV = { GIT_HTTP_LOW_SPEED_LIMIT: '1000', GIT_HTTP_LOW_SPEED_TI
 
 export const workDir = (name) => `${CACHE}/work/${name}`;
 
-// The cache mount and tool paths, git's stall bound, the JIT config by name, and the job-started hook.
+// Each served repository's history as the bake left it, `<repoSlug>.git` (pool/bake/seeds.mjs). Under the cache mount,
+// so the job container reads it at the path a seeded workspace's objects/info/alternates names.
+export const SEEDS = `${CACHE}/seed`;
+
+// The cache mount and tool paths, git's stall bound, the JIT config by name, and the job-started hook with the seeds it
+// fills the workspace from.
 export const jobEnvironmentArgs = () => [
   '--shm-size', '2g',
   '-v', `${CACHE}:${CACHE}`,
   '-e', 'CI_KIT_JIT',
   '-e', 'ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/bin/ci-kit-job-started.sh',
+  '-e', `CI_KIT_SEEDS=${SEEDS}`,
   ...Object.entries({ ...CACHE_ENV, ...GIT_ENV }).flatMap(([k, v]) => ['-e', `${k}=${v}`]),
 ];

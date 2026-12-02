@@ -3,7 +3,7 @@ import { lstat, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:f
 import { dirname, join, resolve, sep } from 'node:path';
 import { parseConfig } from '../../plan/config.mjs';
 
-async function fileBytes(path) {
+export async function fileBytes(path) {
   const stat = await lstat(path);
   if (!stat.isDirectory()) return stat.size; // Includes symlink bytes, never follows their targets.
   const sizes = await Promise.all((await readdir(path)).map(name => fileBytes(join(path, name))));

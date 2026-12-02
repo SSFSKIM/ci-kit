@@ -10,7 +10,7 @@ launcher and bake, and [EC2 and credit preference](#ec2-and-credit-preference) f
 | shared runner image and job-started hook | `pool/image/` |
 | shared cache paths, container environment and queue filter | `pool/agent/docker.mjs`, `pool/agent/logic.mjs` |
 | shared VM container runtime | `pool/vm/` |
-| shared image preparation, setup manifest and job images | `pool/bake/` |
+| shared image preparation, setup manifest, job images and workspace seeds | `pool/bake/` |
 | alerts | `pool/lib/alerts.mjs` |
 | launcher, GCE bake, VM unit and deploy | `gce/`, `lib/gce.mjs` |
 | EC2 bake, VM unit and cloud setup | `ec2/`, `lib/aws.mjs` |
@@ -637,8 +637,9 @@ CI_KIT_COMMIT=$(git rev-parse HEAD) node gce/bake/bake.mjs     # default commit:
 2. It creates `ci-kit-gce-builder-<run id>` (the run id is UTC seconds plus four random characters, so two bakes never
    share one; on demand: `e2-standard-4`, else `n2d-standard-4` when E2 is refused, on `pd-balanced`; the placements
    and their zones in `gce.json` order) from `ubuntu-2404-lts-amd64`. Its startup script (`gce/bake/builder.sh`)
-   installs Docker, clones the kit at the commit, runs `pool/bake/prepare.sh` (Node, the runner image, the caches),
-   requires every declared package/script apply to succeed (cache warming is best effort), installs and enables `ci-kit-gce-job.service`, cleans the disk, reports
+   installs Docker, clones the kit at the commit, runs `pool/bake/prepare.sh` (Node, the runner image, the caches,
+   the job images, the workspace seeds), requires every declared package/script apply to succeed (cache warming and the
+   seeds are best effort), installs and enables `ci-kit-gce-job.service`, cleans the disk, reports
    `ci-kit/bake=ok` (or `failed:<step>`) as a guest attribute, and powers off. GCE deletes a builder still running at
    45 min.
 3. Only on `ok` and power-off within 30 min, it images the builder's disk into the family, labelled
@@ -717,6 +718,60 @@ Each smoke VM must still log `ci-kit smoke: <repo> setup <hash>: installed nothi
 compare EC2's `snapshot full written size` with 11.698 GiB: removing the retained full checkouts should save about
 2.2 GiB (roughly 9.5 GiB afterwards), with job layers and warmed caches unchanged. Snapshot allocation/compression
 means the source-byte log is not an exact prediction; measure both providers' next bake before claiming that saving.
+
+### Workspace seeds
+
+A pool job's checkout used to start from an empty workspace and fetch the whole repository: the 1.3 GB full-history
+checkout (`fetch_depth: 0`, every branch) took p50 40 s and p99 277 s in us-west4 in the week to 2026-12-02, about
+800 VM-minutes a week, and its slow tail cancelled short-limit jobs mid-fetch; MAWS's depth-1 checkout took p50
+10–12 s. So the image carries each manifest repository's history, and a job's checkout fetches only what changed
+since the bake, as the Mac lane's seeded work repository does (mac-lane.md, `workrepo`).
+
+- **The seed** (`pool/bake/seeds.mjs`, after the job images): for each repository of the bake manifest, a bare
+  repository at `/var/lib/ci-kit/cache/seed/<repoSlug>.git` holding what a full-history checkout fetches, every branch
+  (as `refs/remotes/origin/*`) and tag, its HEAD at the default-branch commit the bake resolved. The builder's token
+  is only in the fetch's environment, and a seed whose config holds anything but `core.*` is refused. Best effort: a
+  fetch that fails, stalls (git's low-speed bound) or outlasts the seeds' shared 8 minutes leaves its repository
+  unseeded. The orchestrator's line for each repository ends `; seed <bytes> bytes` or `; seed FAILED (best effort)`;
+  the result travels in the manifest's `warm`, so an orchestrator deployed before seeds accepts it without printing it.
+- **The workspace** (`pool/image/job-started.sh`, in the job container before the first step; the guest passes
+  `CI_KIT_SEEDS`): when `$GITHUB_WORKSPACE` is empty and `$GITHUB_REPOSITORY` has a seed, the hook runs `git init` and
+  `git remote add origin https://github.com/<repo>` there, as checkout would, points `.git/objects/info/alternates` at
+  the seed's objects and puts HEAD at the seed's commit. It logs `ci-kit pool: workspace seeded from the image at
+  <commit> (<date>); checkout fetches what changed since` after its runner line.
+- **The checkout.** actions/checkout v7 keeps a repository whose `.git` exists and whose origin is its URL
+  (`src/git-directory-helper.ts`): it detaches, deletes local branches, runs `git clean -ffdx` and `git reset --hard
+  HEAD` (writing the seed's tree), then fetches with the seed's refs as haves, so at any depth it receives what changed
+  since the bake, and checks out the job's commit. Any preparation that fails makes it empty the workspace and start
+  over, as without a seed. The workspace takes none of the seed's refs: given them, a depth-1 checkout of a branch
+  would keep a stale `origin/<default branch>`, since its fetch overwrites only its own ref. So the checkout ends with
+  the refs, config, shallow file, index and tree an empty workspace gets, and only `objects/info/alternates` differs:
+  the job reads the seed's objects from the seed. `test/pool/seeds.test.mjs` holds this to real git; on 2026-12-02,
+  actions/checkout v7 itself, run on a seeded and an empty workspace of each of the two repositories below, ended with
+  identical config, refs, HEAD, shallow file and index. The bake's real job (ci-kit-sandbox's depth-1 checkout) runs on
+  the new image through the hook, so a seed that broke checkout would fail the bake.
+- **Measured** (2026-12-02, received from github.com into a seeded and an empty workspace):
+
+  | | empty workspace | seed 7 days old |
+  |---|---|---|
+  | the 1.3 GB repository, full history | 1.31 GiB (137,674 objects) | 493 MiB (19,608) |
+  | MAWS, depth 1 | 194 MiB (15,453 objects) | 7.96 MiB (2,702) |
+
+- **Freshness.** A seed is as old as its image: the weekly bake (Sunday 18:00 UTC) refreshes it, as does every bake
+  the hourly declaration check starts, and a failed bake keeps the older one. So it is up to 7 days old, more after a
+  failed bake. Staleness costs bytes, never correctness. For the 1.3 GB repository, by the seed's age (from its refs on
+  2026-12-02): half a day 50 MiB to fetch, 1 day 77 MiB, 2 days 384 MiB, 3 days 467 MiB, 7 days 493 MiB. Its default
+  branch moved 20 MiB in that week; the rest is branches pushed since, which a full-history checkout fetches whole.
+- **Disk.** The seeds add about 1.7 GiB to the image (1.31 GiB for the 1.3 GB repository, 349 MiB for MAWS's 561
+  branches, 51 MiB for ci-kit-sandbox), so to every VM's 50 GB disk whatever its job's repository; a seeded
+  checkout's own objects are only the delta. EC2's snapshot grows as much, and with it each volume's
+  provisioned-initialization charge (about $0.004 a VM at $0.0024/GiB) and its initialization at 200 MiB/s (about 9 s).
+- **What a job sees.** Its workspace holds a `.git` before the first step: a job that never checks out into its
+  workspace finds a repository there at the seed's commit, with no files. Without a seed (an image from before seeds,
+  as EC2's current AMI is; a repository whose seed failed) the hook does nothing and checkout fetches everything.
+- **To check**, in a pool job's log: the seed line after `ci-kit pool: runner …`, then in `Check out` the group
+  `Removing previously created refs, to avoid conflicts` and `git reset --hard HEAD` where an unseeded job logs
+  `Deleting the contents of '…'`, and a shorter fetch.
 
 ### Selecting a repository's job image (M4)
 

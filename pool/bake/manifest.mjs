@@ -81,7 +81,9 @@ export function verifyRepoResults(repos = {}) {
 
 export function logRepoResults(manifest, log) {
   for (const [repo, entry] of Object.entries(manifest.repos ?? {})) {
-    log(`bake: ${repo} setup ${entry.setup_hash}: apply ok (metadata refused; clone credentials absent); ${entry.apply.image_bytes} bytes above base; warm ${entry.warm.ok ? 'ok' : 'FAILED (best effort)'}`);
+    // The seed's result travels in warm (pool/bake/seeds.mjs); a builder before seeds reports none.
+    const seed = entry.warm.seed ? `; seed ${entry.warm.seed.ok === true ? `${entry.warm.seed.bytes} bytes` : 'FAILED (best effort)'}` : '';
+    log(`bake: ${repo} setup ${entry.setup_hash}: apply ok (metadata refused; clone credentials absent); ${entry.apply.image_bytes} bytes above base; warm ${entry.warm.ok ? 'ok' : 'FAILED (best effort)'}${seed}`);
   }
 }
 
