@@ -258,7 +258,8 @@ test('alert: each failure the owner is mailed for has its log-based metric and a
   assert.deepEqual(Object.keys(filters), ['ci-kit-launcher-tick-failed', 'ci-kit-runner-never-online', 'ci-kit-nat-dropped', 'ci-kit-pool-guard-silent', 'ci-kit-pool-guard-trigger-failed']);
   assert.equal(filters['ci-kit-launcher-tick-failed'],
     'resource.type="cloud_scheduler_job" AND resource.labels.job_id="ci-kit-launcher-tick" AND severity>=ERROR');
-  // What the launcher logs for a VM whose runner never came online (launcher.mjs reportNeverOnline).
+  // What the launcher logs for a VM whose runner never came online (launcher.mjs reportNeverOnline). `=` matches the
+  // whole value, so the console tail logged beside it (runner-never-online-console) is evidence, never a second count.
   assert.equal(filters['ci-kit-runner-never-online'],
     'resource.type="cloud_run_revision" AND resource.labels.service_name="ci-kit-launcher" AND severity>=ERROR AND jsonPayload.event="runner-never-online"');
   // A connection a NAT dropped (logged by its ERRORS_ONLY filter: out of ports, or no address to allocate).

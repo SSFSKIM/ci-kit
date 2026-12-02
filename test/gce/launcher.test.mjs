@@ -1071,10 +1071,103 @@ test('a VM RUNNING over 3 min whose runner never came online is reported at ERRO
     const out = await launcher.tick();
     assert.equal(out.launched.length, 1, 'the job is launched again');
     const zone = vm.zone.split('/').pop();
-    assert.deepEqual(errors.map((e) => e.fields), [{ event: 'runner-never-online', instance: name, zone, region: zone.replace(/-[a-z]$/, ''), runningSeconds: 240 }]);
-    assert.match(errors[0].message, new RegExp(`^runner never online: ${name} \\(c3d-highcpu-4@${zone}\\)`));
-    assert.match(errors[0].message, new RegExp(`check ${check}`), egress);
+    const reported = errors.filter((e) => e.fields.event === 'runner-never-online'); // its console is the next test's
+    assert.deepEqual(reported.map((e) => e.fields), [{ event: 'runner-never-online', instance: name, zone, region: zone.replace(/-[a-z]$/, ''), runningSeconds: 240 }]);
+    assert.match(reported[0].message, new RegExp(`^runner never online: ${name} \\(c3d-highcpu-4@${zone}\\)`));
+    assert.match(reported[0].message, new RegExp(`check ${check}`), egress);
   }
+});
+
+// ci-kit#257: nothing else keeps where a never-online VM's boot or runner stopped. Cloud Logging drops its console, and
+// the idle rule deletes the VM minutes later.
+function neverOnline(setupOpts) {
+  const errors = [];
+  const logs = [];
+  const { w, make } = setup(setupOpts);
+  const consoles = new Set(); // as the server keeps it: every tick builds a new Launcher
+  // Timers on the world's clock, which moves only between ticks: a tick that waited on one for a read would never end.
+  const tick = () => make({ after: w.after, consoles, log: (m) => logs.push(m), error: (message, fields) => errors.push({ message, fields }) }).tick();
+  const events = () => errors.splice(0).map((e) => e.fields.event);
+  return { w, errors, logs, tick, events };
+}
+const bootFailing = async ({ w, tick }) => {
+  w.sim.queue(SBX, L(4));
+  await tick();
+  const [name] = vms(w);
+  const vm = w.sim.vm(name);
+  vm.status = 'RUNNING'; // it starts, but its runner never connects
+  vm.lastStartTimestamp = new Date(w.now()).toISOString();
+  return { name, vm, zone: vm.zone.split('/').pop(), reads: () => w.log.filter((l) => l === `read serial ${name}`).length };
+};
+const until = async (ok) => { while (!ok()) await new Promise((resolve) => setImmediate(resolve)); };
+
+test('a never-online VM\'s console tail is logged at ERROR once; a read runs only while the tick\'s work does, and one that hangs or fails is tried again next tick', { timeout: 10_000 }, async () => {
+  const t = neverOnline();
+  const { w, errors, logs, tick, events } = t;
+  const { name, vm, zone, reads } = await bootFailing(t);
+  const pad = (i) => String(i).padStart(2, '0');
+  vm.serial = [
+    ...Array.from({ length: 44 }, (_, i) => `node[812]: [RUNNER 2026-10-16 12:03:${pad(i)}Z INFO Listener] attempt ${i}`),
+    '', '   ',
+    '[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39mci-kit-gce-job.service\x1b[0m.',
+    `node[812]: ${'x'.repeat(400)}`,
+  ].join('\r\n') + '\r\n';
+
+  // A read that never answers runs beside the tick's own work (here the job's new insert, held) and ends with it.
+  w.advance(4 * MIN);
+  let release = null;
+  w.hooks.holdInsert = () => new Promise((resolve) => { release = resolve; });
+  w.hooks.serialPort = () => new Promise(() => {});
+  const ticking = tick();
+  await until(() => release && reads() === 1);
+  delete w.hooks.holdInsert;
+  release();
+  assert.equal((await ticking).launched.length, 1, 'the tick ends with its work: its job is launched again');
+  assert.deepEqual(events(), ['runner-never-online']);
+  assert.ok(logs.includes('never-online consoles: not all read by the end of the tick\'s launches and cleanup; the rest are read next tick'), logs.join('\n'));
+
+  w.advance(MIN);
+  w.hooks.serialPort = () => { throw new GceError(503, 'gce GET /zones/z/instances/x/serialPort: 503 backend error'); };
+  await tick();
+  assert.deepEqual(events(), ['runner-never-online']);
+  assert.ok(logs.some((l) => l.startsWith(`console of ${name}: gce GET`) && l.endsWith('read again next tick')), logs.join('\n'));
+
+  w.advance(MIN);
+  delete w.hooks.serialPort;
+  await tick();
+  const [, logged] = errors;
+  assert.deepEqual(events(), ['runner-never-online', 'runner-never-online-console']);
+  assert.deepEqual(logged.fields, { event: 'runner-never-online-console', instance: name, zone, region: zone.replace(/-[a-z]$/, '') });
+  // The last 40 lines that are not blank, escape sequences stripped and each cut at 300 characters.
+  assert.equal(logged.message, `runner never online: ${name} (c3d-highcpu-4@${zone}), its serial console's last 40 lines:\n${[
+    ...Array.from({ length: 38 }, (_, i) => `node[812]: [RUNNER 2026-10-16 12:03:${pad(i + 6)}Z INFO Listener] attempt ${i + 6}`),
+    '[FAILED] Failed to start ci-kit-gce-job.service.',
+    `node[812]: ${'x'.repeat(289)}…`,
+  ].join('\n')}`);
+
+  w.advance(MIN);
+  await tick();
+  assert.deepEqual(events(), ['runner-never-online'], 'logged once: the entry repeats each tick, its console does not');
+  assert.equal(reads(), 3, 'the hung read, the failed one and the one logged');
+});
+
+test('a zone the instance listing misses does not make the launcher forget a never-online VM whose console it logged', async () => {
+  const t = neverOnline();
+  const { w, tick, events } = t;
+  const { vm, zone, reads } = await bootFailing(t);
+  vm.serial = 'ci-kit-gce-job.service: starting the runner\r\n';
+  w.advance(4 * MIN);
+  await tick();
+  assert.deepEqual(events(), ['runner-never-online', 'runner-never-online-console']);
+  w.advance(MIN);
+  w.hooks.unreachable = zone; // its zone's VMs are missing from this listing, though they live
+  await tick();
+  assert.deepEqual(events(), []);
+  w.advance(MIN);
+  delete w.hooks.unreachable;
+  await tick();
+  assert.deepEqual(events(), ['runner-never-online'], 'its console is not logged again');
+  assert.equal(reads(), 1);
 });
 
 test('a VM whose runner came online is cover however long it has run, and nothing is reported', async () => {

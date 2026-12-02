@@ -2,6 +2,18 @@
 import { machineCpus } from '../../bake/plan.mjs';
 import { providerRunnerLabels } from './contracts.mjs';
 
+// A serial console's last lines, for a log entry: escape sequences (colour, cursor) and other control characters
+// stripped, blank lines dropped, the last `count` kept and each cut at `width` characters.
+const ESCAPES = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]+[0-~]|[@-Z\\-_])/g;
+const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f]/g;
+export function tailLines(text, { count = 40, width = 300 } = {}) {
+  return text.replace(ESCAPES, '').split(/\r\n|\r|\n/)
+    .map((line) => line.replace(CONTROLS, '').trimEnd())
+    .filter((line) => line.trim())
+    .slice(-count)
+    .map((line) => (line.length > width ? `${line.slice(0, width)}…` : line));
+}
+
 // gcloud compute machine-types describe: C4D highcpu memory is not a fixed ratio; N4D highcpu is 2 GiB a vCPU (2026-11-28).
 export const MEMORY_GIB = { e2: { 2: 2, 4: 4, 8: 8, 16: 16 }, c3d: { 4: 8, 8: 16, 16: 32 }, c4d: { 2: 3, 4: 7, 8: 15, 16: 30 }, n4d: { 2: 4, 4: 8, 8: 16, 16: 32 } };
 // Source dates of ledger.mjs's existing catalog rates, not a new quote or a pricing-policy input.

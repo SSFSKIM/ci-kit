@@ -56,8 +56,9 @@ async function deps(preparation) {
   github = gh;
   // stockouts: capacity refusals remembered across ticks (logic.mjs stockoutMemory), for this process's life; limits:
   // the placements' quota limits (room.mjs), read live and kept for minutes; rerunChecks: when each run owed a rerun
-  // was last read (launcher.mjs settleReruns), since every tick builds a new Launcher.
-  return { gce, gh, source, ledgers: new Map(), credits: new Map(), providerState: new Map(), stockouts: stockoutMemory(), rerunChecks: new Map(), limits: createLimits(gce, log) };
+  // was last read (launcher.mjs settleReruns), and consoles the never-online VMs whose console was logged (logConsoles),
+  // since every tick builds a new Launcher.
+  return { gce, gh, source, ledgers: new Map(), credits: new Map(), providerState: new Map(), stockouts: stockoutMemory(), rerunChecks: new Map(), consoles: new Set(), limits: createLimits(gce, log) };
 }
 
 // The clients, set up once by whichever request comes first; a failed setup is retried by the next.
@@ -75,7 +76,7 @@ async function reconcile(preparation) {
   const providers = createProviders({ gce: d.gce, cfg, config, ec2, log, limits: d.limits });
   if (!d.credits.has(cfg.ledger.repo)) d.credits.set(cfg.ledger.repo, createCreditManager({ gh: d.gh, repo: cfg.ledger.repo, log }));
   const creditPreference = await preparation.time('credit', () => d.credits.get(cfg.ledger.repo).update(ec2));
-  const launcher = new Launcher({ provider: providers[0], providers, gh: d.gh, ledger: d.ledgers.get(key), cfg, config, ec2, repoProviders, creditPreference, log, error, stockouts: d.stockouts, providerState: d.providerState, rerunChecks: d.rerunChecks });
+  const launcher = new Launcher({ provider: providers[0], providers, gh: d.gh, ledger: d.ledgers.get(key), cfg, config, ec2, repoProviders, creditPreference, log, error, stockouts: d.stockouts, providerState: d.providerState, rerunChecks: d.rerunChecks, consoles: d.consoles });
   return { config: config.slice(0, 8), repos: cfg.repos.map((r) => r.repo), ...(await launcher.tick(preparation)), github: d.gh.stats() };
 }
 

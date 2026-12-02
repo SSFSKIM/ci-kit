@@ -42,6 +42,14 @@ test('a guest attribute not yet written reads as null; a written one as its valu
   assert.equal(await gce.guestAttribute('z', 'c', 'ci-kit/bake'), 'ok');
 });
 
+test('a serial port is read from the byte asked, a negative start counting back from the newest; a gone instance reads as null', async () => {
+  const output = { kind: 'compute#serialPortOutput', contents: 'boot\r\n', start: '734003', next: '799539' };
+  const { gce, f } = gceWith([['GET /zones/z/instances/a/serialPort?port=1&start=-65536', json(200, output)]]);
+  assert.deepEqual(await gce.serialPortOutput('z', 'a', { start: -65536 }), output);
+  assert.equal(await gce.serialPortOutput('z', 'gone'), null);
+  assert.deepEqual(f.calls.map((c) => c.key), ['GET /zones/z/instances/a/serialPort?port=1&start=-65536', 'GET /zones/z/instances/gone/serialPort?port=1&start=0']);
+});
+
 test('an insert waits for its zone operation and fails with the operation\'s error codes', async () => {
   const op = (status, error) => ({ kind: 'compute#operation', name: 'op-1', zone: `${BASE}/zones/z`, status, ...(error && { error }), selfLink: `${BASE}/zones/z/operations/op-1` });
   let waits = 0;

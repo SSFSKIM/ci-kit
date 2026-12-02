@@ -149,6 +149,22 @@ test('GCE exit and startup failure reports are terminal, missing reports remain 
   assert.deepEqual((await provider.readReports([{ ...row, zone: candidate.zone }])).get(row.alloc), { telemetry: [] });
 });
 
+test('a console tail reads the port\'s last 64 KB, drops the line its window cut, and is null for a VM gone', async () => {
+  const { w, provider } = setup();
+  const asked = [];
+  const vm = { candidate: { zone: 'us-central1-a' }, runner: 'ci-kit-gce-x' };
+  for (const [start, lines] of [['0', ['first', 'second']], ['734003', ['second']]]) {
+    w.gce.serialPortOutput = async (zone, name, opts) => {
+      asked.push([zone, name, opts]);
+      return { contents: 'first\r\nsecond\r\n', start, next: '799539' };
+    };
+    assert.deepEqual(await provider.consoleTail(vm), lines, `from byte ${start}`);
+  }
+  assert.deepEqual(asked[0], ['us-central1-a', 'ci-kit-gce-x', { port: 1, start: -65536 }]);
+  w.gce.serialPortOutput = async () => null;
+  assert.equal(await provider.consoleTail(vm), null);
+});
+
 for (const kind of ['boot', 'notice', 'claimed']) test(`${kind}-only bundles neither claim a runner nor retire its VM`, async () => {
   const { w, provider } = setup();
   let seq = 0;

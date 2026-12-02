@@ -54,6 +54,8 @@
  * @property {(instance: Instance) => Promise<void>} terminate
  * @property {(allocs: object[]) => Promise<Map<string, AllocationReports>>} readReports Only terminal evidence authorizes report-driven claim/retirement.
  * @property {(inventory: object, ledger: object) => Promise<string[]>} cleanupOrphans
+ * @property {(instance: Instance) => Promise<string[]|null>} [consoleTail] The last lines of a live VM's console, null
+ * once it is gone: evidence for a VM whose runner never came online. Optional; a provider without it logs none.
  */
 
 export const providerRunnerName = (provider, alloc) => `ci-kit-${provider}-${alloc}`;
