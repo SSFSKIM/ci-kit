@@ -114,7 +114,14 @@ It installs only the missing names (`sudo -n apt-get` on Linux, `brew install` o
 what installing them would download with the package lists already on the machine (`--print-uris`): nothing, and the
 lists are not updated; a download, and they are updated first, in a job for at most 120 s, past which the install uses
 the lists present; a name those lists do not know (none, or lists older than the package), and they are updated with
-no bound. Then it runs the script with bash from the repository root, with `CI=true` and `CI_KIT_SETUP_MODE=job` (or
+no bound. A job on a GitHub-hosted runner, whose sources name a mirror list (`/etc/apt/apt-mirrors.txt`), downloads
+before it installs, since a mirror can be slow while still sending, which apt's own timeouts do not catch: the first
+mirror has the time the download takes at 2 MB/s (at least 60 s), past which the list's next mirror is put first and
+the download goes on from the files already finished, for up to three of the list's mirrors; after the last, the list
+is put back as it was and the install fetches the rest with no bound. Each switch is a warning naming the mirror and
+how far the download got, and the list is put back when the download ends, before the install. A bake and a self-hosted machine
+download with the install as before: a list changed by a job cancelled mid-switch would outlast the job there.
+Then it runs the script with bash from the repository root, with `CI=true` and `CI_KIT_SETUP_MODE=job` (or
 `bake` in an image build). The script runs **every time**, even on a matching image. Make it idempotent and fast
 when satisfied: check a command or its version before downloading it. The action supplies no secrets. Scripts may use
 tools already available on the runner; the action itself needs no Node on PATH, but it does not provision the

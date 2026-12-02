@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, realpathSync, symlinkSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,6 +39,7 @@ function fixture(t, fields, state = {}) {
   mkdirSync(join(root, '.github'));
   writeFileSync(join(root, '.github/ci-kit.yml'), JSON.stringify({ version: 1, setup: fields, gates: [{ name: 'unit', run: 'true' }] }));
   writeFileSync(join(root, 'state.json'), JSON.stringify(state));
+  if (state.mirrors) writeFileSync(join(root, 'apt-mirrors.txt'), state.mirrors);
   const shim = `#!${process.execPath}
 const fs = require('node:fs');
 const cp = require('node:child_process');
@@ -48,21 +49,41 @@ const args = process.argv.slice(2);
 const root = process.env.FIXTURE;
 const state = JSON.parse(fs.readFileSync(path.join(root, 'state.json')));
 const curlrc = process.env.HOMEBREW_CURLRC && fs.existsSync(process.env.HOMEBREW_CURLRC) ? fs.readFileSync(process.env.HOMEBREW_CURLRC, 'utf8') : null;
-fs.appendFileSync(path.join(root, 'calls'), JSON.stringify({name, args, frontend: process.env.DEBIAN_FRONTEND, noninteractive: process.env.NONINTERACTIVE, curlrc}) + '\\n');
+const mirrors = path.join(root, 'apt-mirrors.txt');
+fs.appendFileSync(path.join(root, 'calls'), JSON.stringify({name, args, frontend: process.env.DEBIAN_FRONTEND, noninteractive: process.env.NONINTERACTIVE, curlrc, mirrors: state.mirrors ? fs.readFileSync(mirrors, 'utf8') : undefined}) + '\\n');
 if (name === 'sudo') {
   if (args.shift() !== '-n') process.exit(99);
   if (args[0] === '--') args.shift();
   const r = cp.spawnSync(args.shift(), args, {stdio: 'inherit', env: process.env});
+  if (r.signal) process.kill(process.pid, r.signal); // as sudo dies of its command's signal
   process.exit(r.status ?? 99);
 }
 let out = '', err = '', code = 0;
 if (name === 'dpkg-query') { out = state.dpkg ?? ''; code = state.queryCode ?? 0; }
-// apt-get answers --print-uris from the lists the state gives: a file to download per name by default, state.uris when
-// set, and a failed request for state.unknown, a name the lists do not know. An update exits state.updateCode.
+// apt-get answers --print-uris from the lists the state gives: a file to download per name by default (state.wanted
+// files f0, f1... when set), each state.size bytes, state.uris in their place when set, and a failed request for
+// state.unknown, a name the lists do not know. With state.mirrors (a mirror list, written to apt-mirrors.txt) the files'
+// URIs go through that list, as on a hosted image, but for state.direct's, from a repository of their own. The nth --download-only fetches state.download[n] of the files left
+// and exits 124 as its timeout would (state.downloadCode, or the nth of state.downloadCodes, in its place;
+// state.downloadSignal kills it instead, as timeout's
+// KILL would), or all of them ('all', the default) and exits
+// 0; --print-uris names only the files not fetched. An update exits state.updateCode.
 if (name === 'apt-get') {
+  const fetchedPath = path.join(root, 'fetched');
+  const fetched = fs.existsSync(fetchedPath) ? fs.readFileSync(fetchedPath, 'utf8').split('\\n') : [];
+  const wanted = state.wanted ? Array.from({length: state.wanted}, (_, i) => 'f' + i) : args.slice(args.indexOf('--no-install-recommends') + 1);
+  const left = wanted.filter((n) => !fetched.includes(n));
   if (args.includes('--print-uris')) {
+    const base = (n) => state.mirrors && !(state.direct ?? []).includes(n) ? 'mirror+file:' + mirrors + '/pool/main/' : 'http://mirror/';
     if (state.unknown) { err = 'E: Unable to locate package ' + state.unknown; code = 100; }
-    else out = (state.uris ?? args.slice(1).filter((a) => !a.startsWith('-')).map((n) => "'http://mirror/" + n + ".deb' " + n + '.deb 1 SHA256:00')).map((l) => l + '\\n').join('');
+    else out = (state.uris ?? left.map((n) => "'" + base(n) + n + ".deb' " + n + '.deb ' + (state.size ?? 1) + ' SHA256:00')).map((l) => l + '\\n').join('');
+  } else if (args.includes('--download-only')) {
+    const tries = fs.readFileSync(path.join(root, 'calls'), 'utf8').trim().split('\\n').map(JSON.parse).filter((c) => c.name === 'apt-get' && c.args.includes('--download-only')).length;
+    const plan = (state.download ?? [])[tries - 1] ?? 'all';
+    const take = plan === 'all' ? left.length : Math.min(plan, left.length);
+    fs.appendFileSync(fetchedPath, left.slice(0, take).map((n) => n + '\\n').join(''));
+    if (take < left.length && state.downloadSignal) process.kill(process.pid, state.downloadSignal);
+    code = take === left.length ? 0 : state.downloadCodes?.[tries - 1] ?? state.downloadCode ?? 124;
   } else if (args[0] === 'update') { code = state.updateCode ?? 0; err = code ? 'E: update failed' : ''; }
   else if (args[0] === 'install') { err = state.aptError ?? ''; code = err ? 1 : 0; }
 }
@@ -82,7 +103,7 @@ if (name === 'brew') {
 if (name === 'xattr') { code = (state.quarantined ?? []).includes(args.at(-1)) ? 0 : 1; out = code ? '' : '0081;test'; }
 process.stdout.write(out); process.stderr.write(err); process.exit(code);
 `;
-  const env = { ...process.env, FIXTURE: root, CI_KIT_SETUP_HASH: '', GITHUB_OUTPUT: '', CI: '', CI_KIT_SETUP_MODE: '', INPUT_ROOT: root, INPUT_INSTALL: 'false', INPUT_SKIP: '', CI_KIT_SETUP_INSTALL_RETRY_S: '0' };
+  const env = { ...process.env, FIXTURE: root, CI_KIT_SETUP_HASH: '', GITHUB_OUTPUT: '', CI: '', CI_KIT_SETUP_MODE: '', INPUT_ROOT: root, INPUT_INSTALL: 'false', INPUT_SKIP: '', CI_KIT_SETUP_INSTALL_RETRY_S: '0', RUNNER_ENVIRONMENT: '' };
   for (const [name, key] of Object.entries({ 'dpkg-query': 'DPKG_QUERY', 'apt-get': 'APT_GET', sudo: 'SUDO', brew: 'BREW', xattr: 'XATTR' })) {
     const path = join(root, name);
     writeFileSync(path, shim, { mode: 0o755 });
@@ -651,6 +672,145 @@ test('a name the lists here do not know (none, or too old) follows an unbounded 
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /apt update for cowsay failed/);
   assert.equal(aptCalls(failing).length, 2, 'no install after it');
+});
+
+// A hosted image's mirror list (its entries out of priority order here), which a hosted job's slow download moves on
+// from. The mirrors' hosts in the order apt asks them, from a list's text:
+const MIRRORS = '# the image\'s mirrors\nhttps://second.example/ubuntu/\tpriority:2\nhttp://slow.example/ubuntu/\tpriority:1\nhttps://third.example/ubuntu/\tpriority:3\n';
+const HOSTED = { RUNNER_ENVIRONMENT: 'github-hosted' };
+const mirrorOrder = (text) => text.split('\n').filter((line) => line && !line.startsWith('#'))
+  .map((line) => [new URL(line.split('\t')[0]).hostname, Number(/priority:(\d+)/.exec(line)[1])])
+  .sort((a, b) => a[1] - b[1]).map(([host]) => host);
+const downloads = (f) => f.calls().filter((c) => c.name === 'sudo' && c.args.includes('--download-only'));
+const aptInstall = (f) => f.calls().find((c) => c.name === 'apt-get' && c.args[0] === 'install' && c.args.includes('-y') && !c.args.some((a) => ['--print-uris', '--download-only'].includes(a)));
+const listWrites = (f) => f.calls().filter((c) => c.name === 'sudo' && c.args[1] === 'cp');
+
+test('a job\'s download through a mirror list that finishes within its budget switches nothing; one that fails is left to the install', (t) => {
+  const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 3, size: 1e6 });
+  const r = f.run({}, HOSTED);
+  successful(r);
+  assert.equal(r.result.installed, 'apt:cowsay');
+  const query = ['install', '--print-uris', '-qq', '-y', '--no-install-recommends', 'cowsay'];
+  // Asked again after the update, which may bring other versions; then downloaded within the budget's floor (3 MB).
+  assert.deepEqual(aptCalls(f).map((a) => a.includes('--print-uris') ? 'query' : a.includes('--download-only') ? 'download' : a[0]), ['query', 'update', 'query', 'download', 'install']);
+  assert.deepEqual(aptCalls(f)[2], query);
+  assert.deepEqual(downloads(f)[0].args, ['-n', 'timeout', '--kill-after=10', '60', f.env.CI_KIT_SETUP_APT_GET, 'install', '--download-only', ...ACQUIRE, '-y', '--no-install-recommends', 'cowsay']);
+  assert.deepEqual(mirrorOrder(downloads(f)[0].mirrors), ['slow.example', 'second.example', 'third.example']);
+  assert.match(r.stdout, /apt downloads 3 files \(3\.0 MB\) for cowsay before installing them; a mirror of \S+apt-mirrors\.txt that has not finished in 60 s is passed over for the next/);
+  assert.doesNotMatch(r.stdout, /::warning::/);
+  assert.deepEqual(listWrites(f), []);
+  assert.equal(readFileSync(join(f.root, 'apt-mirrors.txt'), 'utf8'), MIRRORS);
+
+  const failing = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 3, download: [1], downloadCode: 100 });
+  const failed = failing.run({}, HOSTED);
+  successful(failed);
+  assert.equal(downloads(failing).length, 1, 'a failure is not a slow mirror');
+  assert.match(failed.stdout, /apt's download from slow\.example failed \(100\); the install asks for what is left/);
+  assert.ok(aptInstall(failing));
+  assert.deepEqual(listWrites(failing), []);
+  // One that fails after a switch leaves the install the list as it was, not the mirror that failed it.
+  const switched = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 3, size: 1e6, download: [1, 1], downloadCodes: [124, 100] });
+  successful(switched.run({}, HOSTED));
+  assert.deepEqual(downloads(switched).map((c) => mirrorOrder(c.mirrors)[0]), ['slow.example', 'second.example']);
+  assert.equal(aptInstall(switched).mirrors, MIRRORS);
+});
+
+test('a download past its budget puts the next mirror first and finishes from it, and the list is put back before the install', (t) => {
+  // 200 MB: 100 s at 2 MB/s. The slow mirror fetches 2 of 10 files; the next try has the 160 MB left, 80 s. The cut is
+  // timeout's exit 124, or its KILL when the download outlived the grace (timeout and sudo die of it too).
+  for (const downloadSignal of [undefined, 'SIGKILL']) {
+    const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [2], downloadSignal });
+    const r = f.run({}, HOSTED);
+    successful(r);
+    assert.equal(r.result.installed, 'apt:cowsay');
+    const tries = downloads(f);
+    assert.deepEqual(tries.map((c) => c.args[3]), ['100', '80']);
+    // The slow mirror goes behind the one not yet tried, which apt asks next for a file the first fails.
+    assert.deepEqual(tries.map((c) => mirrorOrder(c.mirrors)), [['slow.example', 'second.example', 'third.example'], ['second.example', 'third.example', 'slow.example']]);
+    assert.equal(aptInstall(f).mirrors, MIRRORS, 'put back when the download ends, before the install');
+    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from slow\.example is slow: in 100 s it finished 40\.0 MB, and 2 of 10 files \(40\.0 of 200\.0 MB\) are done; second\.example is put first in \S+apt-mirrors\.txt and the download goes on \(switch 1 of 2\)/);
+    assert.match(r.stdout, /apt's download finished from second\.example/);
+    assert.equal(listWrites(f).length, 2, 'one switch, one restore');
+    assert.equal(readFileSync(join(f.root, 'apt-mirrors.txt'), 'utf8'), MIRRORS);
+  }
+});
+
+test('a download slow from every mirror tried leaves the rest to the install with the list as it was', (t) => {
+  // Each try's first mirror fetches 1, 3 and 2 of the files left; f4, from a repository of its own, is credited to none.
+  for (const aptError of ['', 'E: Unable to fetch some archives']) {
+    const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [1, 3, 2], direct: ['f4'], aptError });
+    const r = f.run({}, HOSTED);
+    const tries = downloads(f);
+    assert.deepEqual(tries.map((c) => mirrorOrder(c.mirrors)), [
+      ['slow.example', 'second.example', 'third.example'], ['second.example', 'third.example', 'slow.example'], ['third.example', 'slow.example', 'second.example'],
+    ]);
+    // What a try finished does not rank the mirrors, so the install has the machine's own list, byte for byte.
+    assert.equal(aptInstall(f).mirrors, MIRRORS);
+    assert.equal([...r.stdout.matchAll(/::warning::.*is put first/g)].length, 2);
+    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from second\.example is slow: in 90 s it finished 60\.0 MB/);
+    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from third\.example is slow: in 60 s it finished 20\.0 MB, and 6 of 10 files \(120\.0 of 200\.0 MB\) are done\. Every mirror tried was slow, so \S+apt-mirrors\.txt is put back as it was, and the install downloads the other 4 files \(80\.0 MB\) with no bound/);
+    assert.equal(listWrites(f).length, 3, 'two switches and the list put back, before the install');
+    assert.equal(readFileSync(join(f.root, 'apt-mirrors.txt'), 'utf8'), MIRRORS);
+    if (aptError) {
+      assert.equal(r.status, 1);
+      assert.match(r.stderr, /apt install cowsay failed/);
+    } else {
+      successful(r);
+      assert.equal(r.result.installed, 'apt:cowsay');
+    }
+  }
+});
+
+test('a mirror list behind a link is changed and put back beneath the link', (t) => {
+  const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [2] });
+  const target = join(f.root, 'image-mirrors.txt');
+  writeFileSync(target, MIRRORS);
+  rmSync(join(f.root, 'apt-mirrors.txt'));
+  symlinkSync(target, join(f.root, 'apt-mirrors.txt'));
+  successful(f.run({}, HOSTED));
+  assert.deepEqual(mirrorOrder(downloads(f)[1].mirrors), ['second.example', 'third.example', 'slow.example']);
+  assert.ok(lstatSync(join(f.root, 'apt-mirrors.txt')).isSymbolicLink());
+  assert.equal(readFileSync(target, 'utf8'), MIRRORS);
+});
+
+test('a bake, a self-hosted job, and a list without one order for every file download with the install, the list never changed', (t) => {
+  const bake = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [1] });
+  successful(bake.run({ mode: 'bake' }, HOSTED));
+  assert.deepEqual(aptCalls(bake).map((a) => a.includes('--print-uris') ? 'query' : a[0]), ['query', 'update', 'install']);
+  assert.equal(bake.calls().find((c) => c.name === 'sudo' && c.args.includes('update')).args[1], bake.env.CI_KIT_SETUP_APT_GET, 'unbounded');
+  // A self-hosted machine's list is its owner's: a cancelled job could not put it back.
+  const selfHosted = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [1] });
+  successful(selfHosted.run({}, { RUNNER_ENVIRONMENT: 'self-hosted' }));
+  assert.deepEqual(aptCalls(selfHosted).map((a) => a.includes('--print-uris') ? 'query' : a[0]), ['query', 'update', 'install']);
+  // A tie (apt's order is random per file), an entry without a priority, a tag that narrows an entry, a compressed list.
+  const lists = [
+    'http://a.example/ubuntu/\tpriority:1\nhttp://b.example/ubuntu/\tpriority:1\n',
+    'http://a.example/ubuntu/\tpriority:1\nhttp://b.example/ubuntu/\n',
+    'http://a.example/ubuntu/\tarch:amd64 priority:1\nhttp://b.example/ubuntu/\tpriority:2\n',
+    '\x1f\x8b\b\0\0\0\0\0\0\x03\n+)\x02\0',
+  ];
+  for (const mirrors of lists) {
+    const f = fixture(t, { apt: ['cowsay'] }, { mirrors, wanted: 10, size: 20e6, download: [1] });
+    successful(f.run({}, HOSTED));
+    assert.deepEqual(aptCalls(f).map((a) => a.includes('--print-uris') ? 'query' : a[0]), ['query', 'update', 'query', 'install'], JSON.stringify(mirrors));
+    assert.equal(readFileSync(join(f.root, 'apt-mirrors.txt'), 'utf8'), mirrors);
+  }
+  for (const f of [bake, selfHosted]) {
+    assert.deepEqual(downloads(f), []);
+    assert.deepEqual(listWrites(f), []);
+    assert.equal(readFileSync(join(f.root, 'apt-mirrors.txt'), 'utf8'), MIRRORS);
+  }
+});
+
+test('a download whose rest does not come through the list is left to the install, unswitched', (t) => {
+  // f9 comes from a repository of its own; the other nine are fetched before the budget runs out.
+  const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [9], direct: ['f9'] });
+  const r = f.run({}, HOSTED);
+  successful(r);
+  assert.equal(downloads(f).length, 1);
+  assert.deepEqual(listWrites(f), []);
+  assert.match(r.stdout, /::warning::ci-kit setup: apt's download had not finished in 100 s, and 9 of 10 files \(180\.0 of 200\.0 MB\) are done; what is left does not come through \S+apt-mirrors\.txt, so the install fetches it with no bound/);
+  assert.ok(aptInstall(f));
 });
 
 test('installed apt providers satisfy virtual names, including versioned Provides, without update or install', (t) => {
