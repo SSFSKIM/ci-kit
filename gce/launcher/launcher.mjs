@@ -951,8 +951,7 @@ export class Launcher {
   // owed, its failed jobs when several are. Anything else is dropped with its reason. A fired rerun moves the run's
   // attempt on, so no attempt is rerun twice whatever overlapping ticks or a restart do; a rerun GitHub refuses
   // because the run is running again (another launcher's won) stays owed, and a later read settles it from the
-  // attempt it shows. A transient failure also leaves it owed, but for a job log's read (notLost); a row leaves the
-  // store's window 26 h after it ended.
+  // attempt it shows. A transient failure also leaves it owed; a row leaves the store's window 26 h after it ended.
   async settleReruns(seen) {
     const runs = new Map();
     for (const r of seen.rowOf.values()) {
@@ -1040,7 +1039,8 @@ export class Launcher {
   }
 
   // Why a failed job's end was not its runner's loss (logic.mjs lostRunner), or null when it was. Its log is read only
-  // when only the log can tell; a log that cannot be read proves nothing, so the job is not rerun.
+  // when only the log can tell. A read that fails transiently throws, leaving the rerun owed for the next read; one
+  // GitHub answers with a refusal (a 404 or 410: no log to read) proves nothing, so the job is not rerun.
   async notLost(repo, job, preemptedAt, go) {
     const lost = lostRunner(job, preemptedAt);
     if (lost !== null) return lost ? null : 'not a lost runner';
@@ -1049,6 +1049,7 @@ export class Launcher {
     try {
       log = await this.gh.jobLog(repo, job.id);
     } catch (err) {
+      if (!err.status || err.status >= 500 || isRateLimited(err)) throw err;
       this.log(`rerun: the log of ${job.name} (${job.id}) in ${repo} is unread: ${err.message}`);
       return 'not a lost runner (its log unread)';
     }

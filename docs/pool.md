@@ -536,8 +536,9 @@ seconds before the record, as MAWS runs 44605433018's and 44635029958's did), or
 record, or a step failed inside the notice, none was cancelled, and the job's log carries the runner's own
 `##[error]The runner has received a shutdown signal.` line (the second shape production showed, on 2026-12-02: the
 shutdown failed a checkout about 12 s before the record and the job ended a second later, the runner cancelling
-nothing). Its steps alone read like a red, so only then does the launcher read the job's log (one REST call); when
-it cannot read the log, it reruns nothing (`not a lost runner (its log unread)`). A job with a step that failed on its own first is a red,
+nothing). Its steps alone read like a red, so only then does the launcher read the job's log (one REST call); a
+read that fails transiently leaves the rerun owed, and a log GitHub refuses (gone: 404 or 410) reruns nothing (`not a
+lost runner (its log unread)`). A job with a step that failed on its own first is a red,
 not a loss, even when the preemption cut a later step (an upload) short: a failure before the notice, or inside it
 before the record when nothing shows the runner was stopped (inside the notice the shutdown itself can fail a step). It
 reruns the job (POST `actions/jobs/<id>/rerun`, which also reruns the jobs that need it), or the run's failed jobs

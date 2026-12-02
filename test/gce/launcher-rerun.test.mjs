@@ -342,7 +342,7 @@ test('a job whose running step the shutdown cancelled before GCE recorded the pr
   assert.deepEqual([logReads(lostJob.w), logReads(red.w)], [0, 0], 'the steps decide: no log is read');
 });
 
-test('a job the shutdown failed inside the notice, nothing cancelled, is rerun when its log ends on the runner\'s shutdown line; not without the line, nor when the log cannot be read', async () => {
+test('a job the shutdown failed inside the notice, nothing cancelled, is rerun when its log ends on the runner\'s shutdown line; not without the line, nor when GitHub has no log', async () => {
   const signalled = setup();
   const a = await lose(signalled.w, signalled.launcher, { ending: 'signalled' });
   signalled.w.gh.logs.set(a.job.id, `\uFEFF${iso(T0)} ##[group]Run actions/checkout@v4\n${iso(T0)} ${SHUTDOWN}\n`);
@@ -359,19 +359,37 @@ test('a job the shutdown failed inside the notice, nothing cancelled, is rerun w
   assert.deepEqual(reruns(red.w), []);
   assert.deepEqual([rowOf(red.w, b.vm).rerun.state, rowOf(red.w, b.vm).rerun.reason], ['dropped', 'not a lost runner']);
 
-  for (const status of [502, 404]) { // a failed read, and a log GitHub no longer has: no rerun, the reason says why
-    const unread = setup();
-    const c = await lose(unread.w, unread.launcher, { ending: 'signalled' });
-    unread.w.gh.logs.set(c.job.id, `${iso(T0)} ${SHUTDOWN}\n`);
-    unread.w.hooks.jobLog = async () => { throw Object.assign(new Error(`HTTP ${status}`), { status }); };
-    complete(c.run);
-    await ticks(unread.w, unread.launcher, 6);
-    assert.deepEqual(reruns(unread.w), [], `HTTP ${status}`);
-    assert.deepEqual([rowOf(unread.w, c.vm).rerun.state, rowOf(unread.w, c.vm).rerun.reason], ['dropped', 'not a lost runner (its log unread)']);
-    assert.equal(logReads(unread.w), 1, 'a dropped rerun is not read again');
-    assert.deepEqual(unread.launcher.errors, []);
-  }
+  const gone = setup(); // a log GitHub no longer has: no rerun, the reason says why
+  const c = await lose(gone.w, gone.launcher, { ending: 'signalled' });
+  gone.w.hooks.jobLog = async () => { throw Object.assign(new Error('HTTP 404 GET /logs: Not Found'), { status: 404 }); };
+  complete(c.run);
+  await ticks(gone.w, gone.launcher, 6);
+  assert.deepEqual(reruns(gone.w), []);
+  assert.deepEqual([rowOf(gone.w, c.vm).rerun.state, rowOf(gone.w, c.vm).rerun.reason], ['dropped', 'not a lost runner (its log unread)']);
+  await ticks(gone.w, gone.launcher, 12);
+  assert.equal(logReads(gone.w), 1, 'a dropped rerun is not read again');
+  assert.deepEqual(gone.launcher.errors, []);
 });
+
+for (const [what, failure] of [
+  ['a server error', () => Object.assign(new Error('HTTP 502'), { status: 502 })],
+  ['the rate limit', () => Object.assign(new Error('HTTP 403: API rate limit exceeded'), { status: 403 })],
+  ['a timeout', () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })],
+]) {
+  test(`a log read that fails with ${what} leaves the rerun owed; the next read of the run reads the log again`, async () => {
+    const { w, launcher } = setup();
+    const { job, vm, run } = await lose(w, launcher, { ending: 'signalled' });
+    w.gh.logs.set(job.id, `${iso(T0)} ${SHUTDOWN}\n`);
+    w.hooks.jobLog = async () => { throw failure(); };
+    complete(run);
+    await ticks(w, launcher, 6);
+    assert.deepEqual([reruns(w), rowOf(w, vm).rerun.state, logReads(w)], [[], 'owed', 1]);
+    delete w.hooks.jobLog;
+    await ticks(w, launcher, 6);
+    assert.deepEqual(reruns(w), [`rerun job ${job.id}`]);
+    assert.deepEqual([rowOf(w, vm).rerun.state, logReads(w)], ['fired', 2]);
+  });
+}
 
 test('a job whose gate step failed before the preemption is not rerun, though the preemption cut a later step short', async () => {
   const { w, launcher } = setup();
