@@ -368,6 +368,8 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
         const entries = original && mirrorEntries(original.toString('utf8'));
         if (!(entries?.length > 1)) return;
         const shown = printable(list);
+        // The files that come through the list, which its mirrors serve (a direct repository's do not).
+        const throughList = async (some) => (await Promise.all(some.map(async (file) => (await mirrorListOf(file.uri)) === list && file))).filter(Boolean);
         let staging, changed = false;
         // Written beside the list and renamed over it, so apt never reads a list half written.
         const place = async (bytes) => {
@@ -395,16 +397,17 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
         const tries = Math.min(entries.length, APT_MIRROR_TRIES), count = files.length, total = bytesOf(files);
         const budgetFor = (bytes) => Math.max(APT_BUDGET_MIN_S, Math.ceil(bytes / APT_BUDGET_RATE));
         console.log(`ci-kit setup: apt downloads ${count} files (${megabytes(total)} MB) for ${names} before installing them; a mirror of ${shown} that has not finished in ${budgetFor(total)} s is passed over for the next`);
-        const fetched = []; // what each try's first mirror finished (a file it had begun apt resumes, from any mirror)
+        const fetched = []; // what each try's first mirror finished of the list's files (one it had begun apt resumes)
         for (let k = 0; ; k++) {
-          const host = mirrorHost(entries[k].uri), left = bytesOf(files), budget = budgetFor(left);
+          const host = mirrorHost(entries[k].uri), left = bytesOf(files), listed = bytesOf(await throughList(files)), budget = budgetFor(left);
           const download = await attempt(sudo, ['-n', 'timeout', '--kill-after=10', String(budget), aptGet, 'install', '--download-only', ...acquire, '-y', '--no-install-recommends', ...missing], `apt download for ${names}`, true);
           if (download.code === 0) {
             if (k) console.log(`ci-kit setup: apt's download finished from ${host}`);
             return;
           }
-          // timeout's own exits: 124 after its signal, 137 when the download needed its KILL.
-          if (download.code !== 124 && download.code !== 137) {
+          // timeout exits 124 after its TERM; when the download outlives the grace, its KILL takes timeout too (and sudo
+          // dies of it as well).
+          if (download.code !== 124 && download.signal !== 'SIGKILL') {
             console.log(`ci-kit setup: apt's download from ${host} failed (${download.signal || download.code}); the install asks for what is left`);
             return;
           }
@@ -412,17 +415,20 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
           if (after.code !== 0) return;
           const rest = aptDownloads(after.stdout);
           if (!rest.length) return;
-          fetched.push(left - bytesOf(rest));
+          const restListed = await throughList(rest);
+          fetched.push(listed - bytesOf(restListed));
           const progress = `${count - rest.length} of ${count} files (${megabytes(total - bytesOf(rest))} of ${megabytes(total)} MB) are done`;
-          if (!(await mirrorListFor(rest))) {
+          if (!restListed.length) {
             annotation('warning', `ci-kit setup: apt's download had not finished in ${budget} s, and ${progress}; what is left does not come through ${shown}, so the install fetches it with no bound`);
             return;
           }
           const slow = `apt's download from ${host} is slow: in ${budget} s it finished ${megabytes(fetched[k])} MB, and ${progress}`;
           files = rest;
           if (k + 1 < tries) {
+            // The next mirror first, then those not yet tried, then the slow ones: apt asks the others of a file in that
+            // order when one fails it.
             const next = entries[k + 1];
-            if (!(await switchTo([next, ...entries.filter((entry) => entry !== next)]))) return;
+            if (!(await switchTo([...entries.slice(k + 1), ...entries.slice(0, k + 1)]))) return;
             annotation('warning', `ci-kit setup: ${slow}; ${mirrorHost(next.uri)} is put first in ${shown} and the download goes on (switch ${k + 1} of ${tries - 1})`);
             continue;
           }
@@ -436,7 +442,8 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
       }
 
       try {
-        if (mode === 'job' && env.RUNNER_ENVIRONMENT === 'github-hosted' && (probe.code !== 0 || await mirrorListFor(aptDownloads(probe.stdout)))) await downloadAcrossMirrors();
+        // Wherever an update ran: the query after it decides, since the update can change what is downloaded and from where.
+        if (mode === 'job' && env.RUNNER_ENVIRONMENT === 'github-hosted' && (probe.code !== 0 || aptDownloads(probe.stdout).length)) await downloadAcrossMirrors();
         // Set it after sudo, whose normal environment filtering drops DEBIAN_FRONTEND.
         await run(sudo, ['-n', 'env', 'DEBIAN_FRONTEND=noninteractive', aptGet, 'install', ...acquire, '-y', '--no-install-recommends', ...missing], `apt install ${missing.join(', ')}`, true);
       } finally { await restoreList?.(); }

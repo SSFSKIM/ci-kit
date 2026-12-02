@@ -55,6 +55,7 @@ if (name === 'sudo') {
   if (args.shift() !== '-n') process.exit(99);
   if (args[0] === '--') args.shift();
   const r = cp.spawnSync(args.shift(), args, {stdio: 'inherit', env: process.env});
+  if (r.signal) process.kill(process.pid, r.signal); // as sudo dies of its command's signal
   process.exit(r.status ?? 99);
 }
 let out = '', err = '', code = 0;
@@ -63,7 +64,8 @@ if (name === 'dpkg-query') { out = state.dpkg ?? ''; code = state.queryCode ?? 0
 // files f0, f1... when set), each state.size bytes, state.uris in their place when set, and a failed request for
 // state.unknown, a name the lists do not know. With state.mirrors (a mirror list, written to apt-mirrors.txt) the files'
 // URIs go through that list, as on a hosted image, but for state.direct's, from a repository of their own. The nth --download-only fetches state.download[n] of the files left
-// and exits 124 as its timeout would (state.downloadCode in its place), or all of them ('all', the default) and exits
+// and exits 124 as its timeout would (state.downloadCode in its place; state.downloadSignal kills it instead, as timeout's
+// KILL would), or all of them ('all', the default) and exits
 // 0; --print-uris names only the files not fetched. An update exits state.updateCode.
 if (name === 'apt-get') {
   const fetchedPath = path.join(root, 'fetched');
@@ -79,6 +81,7 @@ if (name === 'apt-get') {
     const plan = (state.download ?? [])[tries - 1] ?? 'all';
     const take = plan === 'all' ? left.length : Math.min(plan, left.length);
     fs.appendFileSync(fetchedPath, left.slice(0, take).map((n) => n + '\\n').join(''));
+    if (take < left.length && state.downloadSignal) process.kill(process.pid, state.downloadSignal);
     code = take === left.length ? 0 : state.downloadCode ?? 124;
   } else if (args[0] === 'update') { code = state.updateCode ?? 0; err = code ? 'E: update failed' : ''; }
   else if (args[0] === 'install') { err = state.aptError ?? ''; code = err ? 1 : 0; }
@@ -707,33 +710,38 @@ test('a job\'s download through a mirror list that finishes within its budget sw
 });
 
 test('a download past its budget puts the next mirror first and finishes from it, and the list is put back after the install', (t) => {
-  // 200 MB: 100 s at 2 MB/s. The slow mirror fetches 2 of 10 files; the next try has the 160 MB left, 80 s.
-  const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [2] });
-  const r = f.run({}, HOSTED);
-  successful(r);
-  assert.equal(r.result.installed, 'apt:cowsay');
-  const tries = downloads(f);
-  assert.deepEqual(tries.map((c) => c.args[3]), ['100', '80']);
-  assert.deepEqual(tries.map((c) => mirrorOrder(c.mirrors)), [['slow.example', 'second.example', 'third.example'], ['second.example', 'slow.example', 'third.example']]);
-  assert.deepEqual(mirrorOrder(aptInstall(f).mirrors), ['second.example', 'slow.example', 'third.example']);
-  assert.match(r.stdout, /::warning::ci-kit setup: apt's download from slow\.example is slow: in 100 s it finished 40\.0 MB, and 2 of 10 files \(40\.0 of 200\.0 MB\) are done; second\.example is put first in \S+apt-mirrors\.txt and the download goes on \(switch 1 of 2\)/);
-  assert.match(r.stdout, /apt's download finished from second\.example/);
-  assert.equal(listWrites(f).length, 2, 'one switch, one restore');
-  assert.equal(readFileSync(join(f.root, 'apt-mirrors.txt'), 'utf8'), MIRRORS);
+  // 200 MB: 100 s at 2 MB/s. The slow mirror fetches 2 of 10 files; the next try has the 160 MB left, 80 s. The cut is
+  // timeout's exit 124, or its KILL when the download outlived the grace (timeout and sudo die of it too).
+  for (const downloadSignal of [undefined, 'SIGKILL']) {
+    const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [2], downloadSignal });
+    const r = f.run({}, HOSTED);
+    successful(r);
+    assert.equal(r.result.installed, 'apt:cowsay');
+    const tries = downloads(f);
+    assert.deepEqual(tries.map((c) => c.args[3]), ['100', '80']);
+    // The slow mirror goes behind the one not yet tried, which apt asks next for a file the first fails.
+    assert.deepEqual(tries.map((c) => mirrorOrder(c.mirrors)), [['slow.example', 'second.example', 'third.example'], ['second.example', 'third.example', 'slow.example']]);
+    assert.deepEqual(mirrorOrder(aptInstall(f).mirrors), ['second.example', 'third.example', 'slow.example']);
+    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from slow\.example is slow: in 100 s it finished 40\.0 MB, and 2 of 10 files \(40\.0 of 200\.0 MB\) are done; second\.example is put first in \S+apt-mirrors\.txt and the download goes on \(switch 1 of 2\)/);
+    assert.match(r.stdout, /apt's download finished from second\.example/);
+    assert.equal(listWrites(f).length, 2, 'one switch, one restore');
+    assert.equal(readFileSync(join(f.root, 'apt-mirrors.txt'), 'utf8'), MIRRORS);
+  }
 });
 
 test('a download slow from every mirror tried leaves the rest to the install, from the mirror that fetched the most, and the list is put back even when the install fails', (t) => {
-  // Each try's first mirror fetches 1, 3 and 2 of the files left: the second fetched the most.
+  // Each try's first mirror fetches 1, 3 and 2 of the files left: the second fetched the most, and goes first, the
+  // others behind it in the list's order. f4, from a repository of its own, is credited to no mirror.
   for (const aptError of ['', 'E: Unable to fetch some archives']) {
-    const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [1, 3, 2], aptError });
+    const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [1, 3, 2], direct: ['f4'], aptError });
     const r = f.run({}, HOSTED);
     const tries = downloads(f);
     assert.deepEqual(tries.map((c) => mirrorOrder(c.mirrors)), [
-      ['slow.example', 'second.example', 'third.example'], ['second.example', 'slow.example', 'third.example'], ['third.example', 'slow.example', 'second.example'],
+      ['slow.example', 'second.example', 'third.example'], ['second.example', 'third.example', 'slow.example'], ['third.example', 'slow.example', 'second.example'],
     ]);
     assert.deepEqual(mirrorOrder(aptInstall(f).mirrors), ['second.example', 'slow.example', 'third.example']);
     assert.equal([...r.stdout.matchAll(/::warning::.*is put first/g)].length, 2);
-    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from third\.example is slow: in 60 s it finished 40\.0 MB, and 6 of 10 files \(120\.0 of 200\.0 MB\) are done\. Every mirror tried was slow \(finished in its time: slow\.example 20\.0 MB, second\.example 60\.0 MB, third\.example 40\.0 MB\), so the install downloads the other 4 files \(80\.0 MB\) with no bound, from second\.example first/);
+    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from third\.example is slow: in 60 s it finished 20\.0 MB, and 6 of 10 files \(120\.0 of 200\.0 MB\) are done\. Every mirror tried was slow \(finished in its time: slow\.example 20\.0 MB, second\.example 60\.0 MB, third\.example 20\.0 MB\), so the install downloads the other 4 files \(80\.0 MB\) with no bound, from second\.example first/);
     assert.equal(readFileSync(join(f.root, 'apt-mirrors.txt'), 'utf8'), MIRRORS);
     if (aptError) {
       assert.equal(r.status, 1);
