@@ -37,9 +37,6 @@ const DAILY_AFTER_MS = 5 * 60_000;
 // How long a launch waits for the placements' limits (room.mjs) when the cache must read them: the read runs beside the
 // tick's other reads and is done long before, so this only bounds a slow one, after which the walk runs without them.
 const LIMITS_WAIT_MS = 3_000;
-// How long a tick waits for the consoles of its never-online VMs (logConsoles): each is one small GET, run beside the
-// launches and the cleanup, so this only bounds a slow one, which is read again next tick.
-export const CONSOLE_WAIT_MS = 5_000;
 // The reruns rows owe (settleReruns): each run owed one is read at most every RERUN_EVERY_MS (GitHub fails a lost job
 // at once or about 10 min after its runner went, and the run completes after that, so a few minutes' lag costs little
 // against the REST budget every tool shares), and at most RERUN_RUNS_PER_TICK runs a tick, so a burst of losses
@@ -113,10 +110,13 @@ export class Launcher {
     const seen = await preparation.time('observe', () => this.observe(preparation));
     // Launches start first, and the cleanup runs beside them: neither waits for the other. Launching before cleaning
     // up can only under-admit for a tick (a VM about to be deleted still counts against max_vcpus), never over-admit.
-    // The never-online report's console reads run beside both.
+    // The never-online report starts after both, and its console reads run only while they do: a read never holds the
+    // tick, nor the next one, which the ticker starts only once this one has ended.
     seen.cleaning = this.cleanUp(seen, out);
-    const reported = this.reportNeverOnline(seen);
-    const done = await Promise.allSettled([this.launchAll(seen, out, deadline, preparation), seen.cleaning, reported]);
+    const work = Promise.allSettled([this.launchAll(seen, out, deadline, preparation), seen.cleaning]);
+    const reported = this.reportNeverOnline(seen, work);
+    const done = await work;
+    await reported;
     const failed = done.find((d) => d.status === 'rejected');
     if (failed) throw failed.reason;
     await this.daily(seen);
@@ -548,8 +548,8 @@ export class Launcher {
   // A VM that booted but whose runner never came online covers no job (logic.mjs neverOnline), and is logged at ERROR
   // each tick until the idle rule removes it: its egress may be broken, behind a NAT (egress `nat`) its region's NAT
   // missing, misconfigured or out of ports (spec M6). The entries are logged at once; the returned promise is the
-  // consoles' (logConsoles), and never rejects.
-  reportNeverOnline(seen) {
+  // consoles' (logConsoles), which end with `work`, the tick's launches and cleanup, at the latest, and never rejects.
+  reportNeverOnline(seen, work) {
     const now = this.now();
     const named = runnersNeverOnline({ instances: seen.instances, runners: seen.runners, now, claimed: seen.claimed });
     for (const v of named) {
@@ -560,21 +560,23 @@ export class Launcher {
         `it covers no job. Its egress may be broken: check ${check}`,
       { event: 'runner-never-online', instance: v.name, zone: v.zone, region, runningSeconds });
     }
-    return this.logConsoles(seen, named);
+    return this.logConsoles(seen, named, work);
   }
 
   // The tail of a never-online VM's console, logged once beside its runner-never-online entries: where its boot or its
   // runner stopped, which nothing else keeps (Cloud Logging drops the console, and the idle rule deletes the VM). Its
   // own event, so the alert's metric does not count it (gce/deploy.sh alert). Once a VM for the process's life
-  // (this.consoles); a read that fails or is not done in CONSOLE_WAIT_MS is logged and tried again next tick, and
-  // never fails the tick. A provider without consoleTail (EC2) logs none.
-  async logConsoles(seen, named) {
-    const live = new Set(seen.instances.map((i) => i.name));
-    for (const name of this.consoles) if (!live.has(name)) this.consoles.delete(name);
+  // (this.consoles, forgotten once the VM is gone from a complete listing: one that missed a zone may hide it). A read
+  // runs only while `work` does, the tick's launches and cleanup; one that fails or is still running when they end is
+  // logged and tried again next tick, and never fails the tick. A provider without consoleTail (EC2) logs none.
+  async logConsoles(seen, named, work) {
+    if (seen.complete) {
+      const live = new Set(seen.instances.map((i) => i.name));
+      for (const name of this.consoles) if (!live.has(name)) this.consoles.delete(name);
+    }
     const due = named.filter((v) => !this.consoles.has(v.name) && this.providerOf(v)?.consoleTail);
     if (!due.length) return;
     let expired = false;
-    const wait = this.after(CONSOLE_WAIT_MS);
     await Promise.race([
       Promise.all(due.map(async (v) => {
         try {
@@ -589,10 +591,9 @@ export class Launcher {
           if (!expired) this.log(`console of ${v.name}: ${err.message}; read again next tick`);
         }
       })),
-      wait.promise.then(() => { expired = true; }),
+      work.then(() => { expired = true; }),
     ]);
-    wait.cancel();
-    if (expired) this.log(`never-online consoles: not all read in ${CONSOLE_WAIT_MS / 1000} s; the rest are read next tick`);
+    if (expired) this.log('never-online consoles: not all read by the end of the tick\'s launches and cleanup; the rest are read next tick');
   }
 
   // ── launches ───────────────────────────────────────────────────────────────────────────────────────────────────

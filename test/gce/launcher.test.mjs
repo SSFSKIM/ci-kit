@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { world, gceErr } from './fake-world.mjs';
-import { Launcher, CONSOLE_WAIT_MS } from '../../gce/launcher/launcher.mjs';
+import { Launcher } from '../../gce/launcher/launcher.mjs';
 import { createGceLedger } from '../../gce/launcher/ledger-store.mjs';
 import { parseRow, launchRow, renderRow, finalRow, runningRow, dollars } from '../../gce/launcher/ledger.mjs';
 import { WEST, CENTRAL, ONE_REGION_CFG, M6_CFG, TEN_CFG } from './config-fixtures.mjs';
@@ -1080,28 +1080,31 @@ test('a VM RUNNING over 3 min whose runner never came online is reported at ERRO
 
 // ci-kit#257: nothing else keeps where a never-online VM's boot or runner stopped. Cloud Logging drops its console, and
 // the idle rule deletes the VM minutes later.
-test('a never-online VM\'s console tail is logged at ERROR once; a read that hangs or fails is tried again next tick and never fails it', { timeout: 10_000 }, async () => {
+function neverOnline(setupOpts) {
   const errors = [];
   const logs = [];
-  let fire = () => {};
-  const timer = (ms) => {
-    let id;
-    const promise = new Promise((resolve) => { id = setTimeout(resolve, ms); });
-    return { promise, cancel: () => clearTimeout(id) };
-  };
-  // The console's wait ends when the test ends it; every other timer is the launcher's own.
-  const after = (ms) => (ms === CONSOLE_WAIT_MS ? { promise: new Promise((resolve) => { fire = resolve; }), cancel: () => {} } : timer(ms));
-  const { w, make } = setup();
+  const { w, make } = setup(setupOpts);
   const consoles = new Set(); // as the server keeps it: every tick builds a new Launcher
-  const tick = () => make({ after, consoles, log: (m) => logs.push(m), error: (message, fields) => errors.push({ message, fields }) }).tick();
+  // Timers on the world's clock, which moves only between ticks: a tick that waited on one for a read would never end.
+  const tick = () => make({ after: w.after, consoles, log: (m) => logs.push(m), error: (message, fields) => errors.push({ message, fields }) }).tick();
   const events = () => errors.splice(0).map((e) => e.fields.event);
+  return { w, errors, logs, tick, events };
+}
+const bootFailing = async ({ w, tick }) => {
   w.sim.queue(SBX, L(4));
   await tick();
   const [name] = vms(w);
   const vm = w.sim.vm(name);
-  const zone = vm.zone.split('/').pop();
   vm.status = 'RUNNING'; // it starts, but its runner never connects
   vm.lastStartTimestamp = new Date(w.now()).toISOString();
+  return { name, vm, zone: vm.zone.split('/').pop(), reads: () => w.log.filter((l) => l === `read serial ${name}`).length };
+};
+const until = async (ok) => { while (!ok()) await new Promise((resolve) => setImmediate(resolve)); };
+
+test('a never-online VM\'s console tail is logged at ERROR once; a read runs only while the tick\'s work does, and one that hangs or fails is tried again next tick', { timeout: 10_000 }, async () => {
+  const t = neverOnline();
+  const { w, errors, logs, tick, events } = t;
+  const { name, vm, zone, reads } = await bootFailing(t);
   const pad = (i) => String(i).padStart(2, '0');
   vm.serial = [
     ...Array.from({ length: 44 }, (_, i) => `node[812]: [RUNNER 2026-10-16 12:03:${pad(i)}Z INFO Listener] attempt ${i}`),
@@ -1109,16 +1112,19 @@ test('a never-online VM\'s console tail is logged at ERROR once; a read that han
     '[\x1b[0;1;31mFAILED\x1b[0m] Failed to start \x1b[0;1;39mci-kit-gce-job.service\x1b[0m.',
     `node[812]: ${'x'.repeat(400)}`,
   ].join('\r\n') + '\r\n';
-  const reads = () => w.log.filter((l) => l === `read serial ${name}`).length;
 
+  // A read that never answers runs beside the tick's own work (here the job's new insert, held) and ends with it.
   w.advance(4 * MIN);
-  w.hooks.serialPort = () => {
-    setImmediate(() => fire());
-    return new Promise(() => {}); // never answers
-  };
-  assert.equal((await tick()).launched.length, 1, 'the tick goes on: its job is launched again');
+  let release = null;
+  w.hooks.holdInsert = () => new Promise((resolve) => { release = resolve; });
+  w.hooks.serialPort = () => new Promise(() => {});
+  const ticking = tick();
+  await until(() => release && reads() === 1);
+  delete w.hooks.holdInsert;
+  release();
+  assert.equal((await ticking).launched.length, 1, 'the tick ends with its work: its job is launched again');
   assert.deepEqual(events(), ['runner-never-online']);
-  assert.ok(logs.includes(`never-online consoles: not all read in ${CONSOLE_WAIT_MS / 1000} s; the rest are read next tick`), logs.join('\n'));
+  assert.ok(logs.includes('never-online consoles: not all read by the end of the tick\'s launches and cleanup; the rest are read next tick'), logs.join('\n'));
 
   w.advance(MIN);
   w.hooks.serialPort = () => { throw new GceError(503, 'gce GET /zones/z/instances/x/serialPort: 503 backend error'); };
@@ -1143,6 +1149,25 @@ test('a never-online VM\'s console tail is logged at ERROR once; a read that han
   await tick();
   assert.deepEqual(events(), ['runner-never-online'], 'logged once: the entry repeats each tick, its console does not');
   assert.equal(reads(), 3, 'the hung read, the failed one and the one logged');
+});
+
+test('a zone the instance listing misses does not make the launcher forget a never-online VM whose console it logged', async () => {
+  const t = neverOnline();
+  const { w, tick, events } = t;
+  const { vm, zone, reads } = await bootFailing(t);
+  vm.serial = 'ci-kit-gce-job.service: starting the runner\r\n';
+  w.advance(4 * MIN);
+  await tick();
+  assert.deepEqual(events(), ['runner-never-online', 'runner-never-online-console']);
+  w.advance(MIN);
+  w.hooks.unreachable = zone; // its zone's VMs are missing from this listing, though they live
+  await tick();
+  assert.deepEqual(events(), []);
+  w.advance(MIN);
+  delete w.hooks.unreachable;
+  await tick();
+  assert.deepEqual(events(), ['runner-never-online'], 'its console is not logged again');
+  assert.equal(reads(), 1);
 });
 
 test('a VM whose runner came online is cover however long it has run, and nothing is reported', async () => {
