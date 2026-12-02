@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, realpathSync, symlinkSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -729,9 +729,8 @@ test('a download past its budget puts the next mirror first and finishes from it
   }
 });
 
-test('a download slow from every mirror tried leaves the rest to the install, from the mirror that fetched the most, and the list is put back even when the install fails', (t) => {
-  // Each try's first mirror fetches 1, 3 and 2 of the files left: the second fetched the most, and goes first, the
-  // others behind it in the list's order. f4, from a repository of its own, is credited to no mirror.
+test('a download slow from every mirror tried leaves the rest to the install with the list as it was, put back even when the install fails', (t) => {
+  // Each try's first mirror fetches 1, 3 and 2 of the files left; f4, from a repository of its own, is credited to none.
   for (const aptError of ['', 'E: Unable to fetch some archives']) {
     const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [1, 3, 2], direct: ['f4'], aptError });
     const r = f.run({}, HOSTED);
@@ -739,9 +738,12 @@ test('a download slow from every mirror tried leaves the rest to the install, fr
     assert.deepEqual(tries.map((c) => mirrorOrder(c.mirrors)), [
       ['slow.example', 'second.example', 'third.example'], ['second.example', 'third.example', 'slow.example'], ['third.example', 'slow.example', 'second.example'],
     ]);
-    assert.deepEqual(mirrorOrder(aptInstall(f).mirrors), ['second.example', 'slow.example', 'third.example']);
+    // What a try finished does not rank the mirrors, so the install has the machine's own list, byte for byte.
+    assert.equal(aptInstall(f).mirrors, MIRRORS);
     assert.equal([...r.stdout.matchAll(/::warning::.*is put first/g)].length, 2);
-    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from third\.example is slow: in 60 s it finished 20\.0 MB, and 6 of 10 files \(120\.0 of 200\.0 MB\) are done\. Every mirror tried was slow \(finished in its time: slow\.example 20\.0 MB, second\.example 60\.0 MB, third\.example 20\.0 MB\), so the install downloads the other 4 files \(80\.0 MB\) with no bound, from second\.example first/);
+    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from second\.example is slow: in 90 s it finished 60\.0 MB/);
+    assert.match(r.stdout, /::warning::ci-kit setup: apt's download from third\.example is slow: in 60 s it finished 20\.0 MB, and 6 of 10 files \(120\.0 of 200\.0 MB\) are done\. Every mirror tried was slow, so the install downloads the other 4 files \(80\.0 MB\) with no bound, from \S+apt-mirrors\.txt as it was/);
+    assert.equal(listWrites(f).length, 3, 'two switches and the list put back, before the install');
     assert.equal(readFileSync(join(f.root, 'apt-mirrors.txt'), 'utf8'), MIRRORS);
     if (aptError) {
       assert.equal(r.status, 1);
@@ -751,6 +753,18 @@ test('a download slow from every mirror tried leaves the rest to the install, fr
       assert.equal(r.result.installed, 'apt:cowsay');
     }
   }
+});
+
+test('a mirror list behind a link is changed and put back beneath the link', (t) => {
+  const f = fixture(t, { apt: ['cowsay'] }, { mirrors: MIRRORS, wanted: 10, size: 20e6, download: [2] });
+  const target = join(f.root, 'image-mirrors.txt');
+  writeFileSync(target, MIRRORS);
+  rmSync(join(f.root, 'apt-mirrors.txt'));
+  symlinkSync(target, join(f.root, 'apt-mirrors.txt'));
+  successful(f.run({}, HOSTED));
+  assert.deepEqual(mirrorOrder(downloads(f)[1].mirrors), ['second.example', 'third.example', 'slow.example']);
+  assert.ok(lstatSync(join(f.root, 'apt-mirrors.txt')).isSymbolicLink());
+  assert.equal(readFileSync(target, 'utf8'), MIRRORS);
 });
 
 test('a bake, a self-hosted job, and a list without one order for every file download with the install, the list never changed', (t) => {

@@ -363,13 +363,15 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
       async function downloadAcrossMirrors() {
         const query = await downloadQuery(); // the update may have brought other versions
         let files = query.code === 0 ? aptDownloads(query.stdout) : [];
-        const list = await mirrorListFor(files);
+        // The list as the sources name it, and the file it is (beneath a link, which stays), which is changed.
+        const named = await mirrorListFor(files);
+        const list = named && await realpath(named).catch(() => null);
         const original = list && await readFile(list).catch(() => null); // put back byte for byte
         const entries = original && mirrorEntries(original.toString('utf8'));
         if (!(entries?.length > 1)) return;
-        const shown = printable(list);
+        const shown = printable(named);
         // The files that come through the list, which its mirrors serve (a direct repository's do not).
-        const throughList = async (some) => (await Promise.all(some.map(async (file) => (await mirrorListOf(file.uri)) === list && file))).filter(Boolean);
+        const throughList = async (some) => (await Promise.all(some.map(async (file) => (await mirrorListOf(file.uri)) === named && file))).filter(Boolean);
         let staging, changed = false;
         // Written beside the list and renamed over it, so apt never reads a list half written.
         const place = async (bytes) => {
@@ -397,7 +399,6 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
         const tries = Math.min(entries.length, APT_MIRROR_TRIES), count = files.length, total = bytesOf(files);
         const budgetFor = (bytes) => Math.max(APT_BUDGET_MIN_S, Math.ceil(bytes / APT_BUDGET_RATE));
         console.log(`ci-kit setup: apt downloads ${count} files (${megabytes(total)} MB) for ${names} before installing them; a mirror of ${shown} that has not finished in ${budgetFor(total)} s is passed over for the next`);
-        const fetched = []; // what each try's first mirror finished of the list's files (one it had begun apt resumes)
         for (let k = 0; ; k++) {
           const host = mirrorHost(entries[k].uri), left = bytesOf(files), listed = bytesOf(await throughList(files)), budget = budgetFor(left);
           const download = await attempt(sudo, ['-n', 'timeout', '--kill-after=10', String(budget), aptGet, 'install', '--download-only', ...acquire, '-y', '--no-install-recommends', ...missing], `apt download for ${names}`, true);
@@ -416,13 +417,13 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
           const rest = aptDownloads(after.stdout);
           if (!rest.length) return;
           const restListed = await throughList(rest);
-          fetched.push(listed - bytesOf(restListed));
           const progress = `${count - rest.length} of ${count} files (${megabytes(total - bytesOf(rest))} of ${megabytes(total)} MB) are done`;
           if (!restListed.length) {
             annotation('warning', `ci-kit setup: apt's download had not finished in ${budget} s, and ${progress}; what is left does not come through ${shown}, so the install fetches it with no bound`);
             return;
           }
-          const slow = `apt's download from ${host} is slow: in ${budget} s it finished ${megabytes(fetched[k])} MB, and ${progress}`;
+          // The list's files it finished (one it had begun, the next mirror resumes).
+          const slow = `apt's download from ${host} is slow: in ${budget} s it finished ${megabytes(listed - bytesOf(restListed))} MB, and ${progress}`;
           files = rest;
           if (k + 1 < tries) {
             // The next mirror first, then those not yet tried, then the slow ones: apt asks the others of a file in that
@@ -432,11 +433,11 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
             annotation('warning', `ci-kit setup: ${slow}; ${mirrorHost(next.uri)} is put first in ${shown} and the download goes on (switch ${k + 1} of ${tries - 1})`);
             continue;
           }
-          // Every try spent: the mirror that finished the most is the best known, and the install takes the rest from it.
-          const best = entries[fetched.indexOf(Math.max(...fetched))];
-          if (!(await switchTo([best, ...entries.filter((entry) => entry !== best)]))) return;
-          const each = entries.slice(0, tries).map((entry, i) => `${mirrorHost(entry.uri)} ${megabytes(fetched[i])} MB`).join(', ');
-          annotation('warning', `ci-kit setup: ${slow}. Every mirror tried was slow (finished in its time: ${each}), so the install downloads the other ${rest.length} files (${megabytes(bytesOf(rest))} MB) with no bound, from ${mirrorHost(best.uri)} first`);
+          // Every try spent. What each finished does not say which mirror is fastest (one can finish a file another had
+          // nearly fetched), so the install takes the rest from the list as the machine had it, as it would have without
+          // this step.
+          const restored = await place(original).then(() => { changed = false; return true; }, () => false);
+          annotation('warning', `ci-kit setup: ${slow}. Every mirror tried was slow, so the install downloads the other ${rest.length} files (${megabytes(bytesOf(rest))} MB) with no bound, from ${shown} ${restored ? 'as it was' : 'as last switched (it could not be put back yet)'}`);
           return;
         }
       }
