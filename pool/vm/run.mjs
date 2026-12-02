@@ -1,5 +1,5 @@
 // The container contract shared by ephemeral GCE and EC2 job VMs.
-import { jobEnvironmentArgs, workDir, IMAGE } from '../agent/docker.mjs';
+import { jobEnvironmentArgs, workDir, IMAGE, SEED_MOUNT } from '../agent/docker.mjs';
 
 export const SMOKE_SCRIPT = '/opt/ci-kit/gce/vm/smoke.sh';
 // GCE resolves DNS at this address. All other TCP/UDP metadata traffic is denied in Docker's host-owned chain.
@@ -19,14 +19,15 @@ export function arrivingPlacement(reads) {
 
 // placement: the VM's {machine, provisioning ('spot'|'standard'), zone}, as its cloud's metadata says; the job-started
 // hook prints it in the job's log and summary, so a job's page says what it ran on. A field the VM could not read is
-// left out.
-export function jobRunArgs({ name, cpus, smoke, image = IMAGE, placement = {} }) {
+// left out. seed: the job's repository's seed (selectSeed), which the hook lends to the workspace.
+export function jobRunArgs({ name, cpus, smoke, image = IMAGE, placement = {}, seed = null }) {
   const said = { CI_KIT_MACHINE: placement.machine, CI_KIT_PROVISIONING: placement.provisioning, CI_KIT_ZONE: placement.zone };
   return [
     'run', '--rm', '--name', name,
     '-e', `CI_KIT_CORES=0-${cpus - 1}`,
     ...Object.entries(said).filter(([, v]) => /^[a-z0-9.-]+$/.test(v ?? '')).flatMap(([k, v]) => ['-e', `${k}=${v}`]),
     ...jobEnvironmentArgs(),
+    ...(seed ? ['-v', `${seed}:${SEED_MOUNT}:ro`, '-e', `CI_KIT_SEED=${SEED_MOUNT}`] : []),
     ...(smoke
       ? ['-e', `CI_KIT_EXPECT_CPUS=${smoke.expectCpus}`, '-e', `CI_KIT_WORK=${workDir(name)}`,
         '-v', `${SMOKE_SCRIPT}:/usr/local/bin/ci-kit-smoke:ro`, '--entrypoint', '/usr/local/bin/ci-kit-smoke']

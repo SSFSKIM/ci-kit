@@ -15,6 +15,7 @@ function fixture({ repo, present = true, smoke = null, jit = 'secret-jit', label
     prepareContainer: async name => calls.push(['prepare', name]),
     smokeJobImages: async () => calls.push(['smoke-images']),
     cpus: 4,
+    selectSeed: async (repo, { log }) => { calls.push(['seed', repo]); log(`seed for ${repo}`); return repo ? `/seeds/${repo}.git` : null; },
     selectJobImage: (repo, options) => selectJobImage(repo, { ...options, exec: async (cmd, args) => {
       calls.push([cmd, ...args]);
       if (!present) throw new Error('No such image');
@@ -48,6 +49,9 @@ for (const [scenario, repo, present, expected, label = repo] of [
     assert.ok(logIndex >= 0 && logIndex < runIndex);
     if (repo && present && label?.toLowerCase() !== repo.toLowerCase()) assert.match(f.calls[logIndex][1], /lacks matching CI_KIT_REPO/);
     assert.deepEqual(options.env, { CI_KIT_JIT: 'secret-jit' });
+    // The job's repository's seed, and no other, is mounted read-only (pool/vm/container.mjs selectSeed).
+    assert.ok(f.calls.findIndex(c => c[0] === 'seed' && c[1] === repo) < runIndex);
+    assert.equal(args.includes(`/seeds/${repo}.git:/var/lib/ci-kit/seed.git:ro`), Boolean(repo));
     assert.ok(!args.includes('secret-jit'));
     assert.deepEqual(f.calls.at(-1), ['report', 'job', 'exit:0']);
     // The job container's git transfers are watched while it runs, and only then.

@@ -11,6 +11,9 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bakeSeeds } from '../../pool/bake/seeds.mjs';
+import { selectSeed } from '../../pool/vm/container.mjs';
+import { jobRunArgs } from '../../pool/vm/run.mjs';
+import { CACHE, SEEDS, SEED_MOUNT } from '../../pool/agent/docker.mjs';
 
 const HOOK = new URL('../../pool/image/job-started.sh', import.meta.url).pathname;
 const REPO = 'Owner/Repo.js';
@@ -63,8 +66,8 @@ async function world(t) {
   return { dir, base, upstream, author, commit };
 }
 
-const hookEnv = (work, seeds, base) => ({ PATH: process.env.PATH, HOME: process.env.HOME, ...quiet, GITHUB_REPOSITORY: REPO,
-  GITHUB_WORKSPACE: work, GITHUB_SERVER_URL: `file://${base}`, ...(seeds ? { CI_KIT_SEEDS: seeds } : {}) });
+const hookEnv = (work, seed, base) => ({ PATH: process.env.PATH, HOME: process.env.HOME, ...quiet, GITHUB_REPOSITORY: REPO,
+  GITHUB_WORKSPACE: work, GITHUB_SERVER_URL: `file://${base}`, ...(seed ? { CI_KIT_SEED: seed } : {}) });
 const runHook = (env) => execFileSync('bash', ['-e', HOOK], { env, encoding: 'utf8' });
 
 // actions/checkout v7 on a workspace: an existing repository is kept only with a .git and the expected origin, then
@@ -108,20 +111,26 @@ const state = (work) => ({
 });
 const ownObjects = (work) => Number(/in-pack: (\d+)/.exec(git(work, 'count-objects', '-v'))[1]) + Number(/^count: (\d+)/m.exec(git(work, 'count-objects', '-v'))[1]);
 
-test('a bake seeds each repository bare, with every branch and tag, HEAD at its revision, and no credential', async (t) => {
+// A bake of the world's repository as main stands now, as a builder 10 minutes up would make it; returns its seed.
+async function bake(w, { manifest, exec = execFor([]), log = () => {}, auth = () => ({}), uptimeSeconds = () => 600 } = {}) {
+  manifest ??= { repos: { [REPO]: { revision: git(w.upstream, 'rev-parse', 'main'), setup_hash: 'a'.repeat(16) } } };
+  const seeds = join(w.dir, 'seeds');
+  const results = await bakeSeeds({ manifest, seeds, origin: `file://${w.base}`, exec, log, auth, uptimeSeconds });
+  return { seeds, seed: join(seeds, `${SLUG}.git`), results };
+}
+
+test('a bake seeds each repository bare, with every branch and tag, HEAD at its revision, its name, and no credential', async (t) => {
   const w = await world(t);
   const revision = git(w.upstream, 'rev-parse', 'main');
-  const manifest = { repos: { [REPO]: { revision, setup_hash: 'a'.repeat(16) } } };
   const calls = [], logs = [];
-  const seeds = join(w.dir, 'seeds');
-  const results = await bakeSeeds({ manifest, seeds, origin: `file://${w.base}`, exec: execFor(calls), log: (m) => logs.push(m),
+  const { seeds, seed, results } = await bake(w, { exec: execFor(calls), log: (m) => logs.push(m),
     auth: (repo) => ({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: `secret-for-${repo}` }) });
-  const seed = join(seeds, `${SLUG}.git`);
   assert.equal(git(seed, 'rev-parse', '--is-bare-repository'), 'true');
   assert.equal(git(seed, 'rev-parse', 'HEAD'), revision);
   assert.throws(() => git(seed, 'symbolic-ref', 'HEAD')); // detached
   assert.deepEqual(git(seed, 'for-each-ref', '--format=%(refname)').split('\n'), ['refs/remotes/origin/feature', 'refs/remotes/origin/main', 'refs/tags/v1']);
   assert.ok(git(seed, 'config', '--local', '--name-only', '--list').split('\n').every((key) => key.startsWith('core.')));
+  assert.equal(await readFile(join(seed, 'ci-kit-repo'), 'utf8'), `${REPO}\n`);
   const fetch = calls.find((c) => c.args.includes('fetch'));
   assert.equal(fetch.env.GIT_CONFIG_VALUE_0, `secret-for-${REPO}`);
   assert.ok(!fetch.args.some((a) => a.includes('secret')));
@@ -133,32 +142,34 @@ test('a bake seeds each repository bare, with every branch and tag, HEAD at its 
   assert.match(logs[0], new RegExp(`^ci-kit bake: ${REPO} seed at ${revision.slice(0, 12)}: \\d+ bytes$`));
 });
 
-test('a seed that cannot be made is removed and reported, and the bake goes on', async (t) => {
+test('a seed that cannot be made, or made in the builder\'s time, is removed and reported, and the bake goes on', async (t) => {
   const w = await world(t);
-  const manifest = { repos: {
+  const logs = [];
+  const { seeds, results } = await bake(w, { log: (m) => logs.push(m), manifest: { repos: {
     'Owner/Gone': { revision: 'b'.repeat(40), setup_hash: 'a'.repeat(16) }, // no such repository
     [REPO]: { revision: 'c'.repeat(40), setup_hash: 'a'.repeat(16) }, // a revision the fetch did not bring
-  } };
-  const logs = [], seeds = join(w.dir, 'seeds');
-  const results = await bakeSeeds({ manifest, seeds, origin: `file://${w.base}`, exec: execFor([]), auth: () => ({}), log: (m) => logs.push(m) });
+  } } });
   assert.deepEqual(await readdir(seeds), []);
   assert.deepEqual(results, { 'Owner/Gone': { ok: false }, [REPO]: { ok: false } });
   assert.equal(logs.filter((l) => /seed FAILED \(best effort; its jobs check out without one\): git exited/.test(l)).length, 2);
+  // A builder already 25 minutes up fetches nothing.
+  const calls = [];
+  const late = await bake(w, { exec: execFor(calls), uptimeSeconds: () => 25 * 60 });
+  assert.deepEqual(late.results, { [REPO]: { ok: false } });
+  assert.ok(!calls.some((c) => c.args.includes('fetch')));
 });
 
 for (const depth of [1, 0]) {
   test(`a seeded workspace's checkout at depth ${depth} ends as an empty workspace's does, having fetched only what changed`, async (t) => {
     const w = await world(t);
-    const manifest = { repos: { [REPO]: { revision: git(w.upstream, 'rev-parse', 'main'), setup_hash: 'a'.repeat(16) } } };
-    const seeds = join(w.dir, 'seeds');
-    await bakeSeeds({ manifest, seeds, origin: `file://${w.base}`, exec: execFor([]), auth: () => ({}), log: () => {} });
+    const { seed } = await bake(w);
     // After the bake: main moves on, a branch is born, the feature branch is deleted.
     const sha = await w.commit({ 'data/0.bin': 'changed\n', 'new.txt': 'new\n' }, 'after the bake');
     git(w.author, 'push', '--quiet', 'origin', 'main', 'main:later', ':feature');
 
     const seeded = join(w.dir, 'seeded', 'Repo.js', 'Repo.js'), empty = join(w.dir, 'empty', 'Repo.js', 'Repo.js');
     for (const work of [seeded, empty]) await mkdir(work, { recursive: true });
-    assert.match(runHook(hookEnv(seeded, seeds, w.base)), /\nci-kit pool: workspace seeded from the image at [0-9a-f]{12} \(\d{4}-\d\d-\d\d\); checkout fetches what changed since\n$/);
+    assert.match(runHook(hookEnv(seeded, seed, w.base)), /\nci-kit pool: workspace seeded from the image at [0-9a-f]{12} \(\d{4}-\d\d-\d\d\); checkout fetches what changed since\n$/);
     assert.doesNotMatch(runHook(hookEnv(empty, null, w.base)), /seeded/);
     assert.deepEqual(await readdir(seeded), ['.git']);
     assert.deepEqual(git(seeded, 'for-each-ref'), ''); // none of the seed's refs
@@ -173,28 +184,24 @@ for (const depth of [1, 0]) {
   });
 }
 
-test('the hook leaves the workspace as it found it when there is no seed for it or it is not empty', async (t) => {
+test('the hook leaves the workspace as it found it without a seed or when it is not empty', async (t) => {
   const w = await world(t);
   const work = join(w.dir, 'work');
   await mkdir(work);
-  for (const seeds of [null, join(w.dir, 'no-seeds')]) {
-    assert.match(runHook(hookEnv(work, seeds, w.base)), /^ci-kit pool: runner .*\n$/);
+  for (const seed of [null, join(w.dir, 'no-seed.git')]) {
+    assert.match(runHook(hookEnv(work, seed, w.base)), /^ci-kit pool: runner .*\n$/);
     assert.deepEqual(await readdir(work), []);
   }
-  const seeds = join(w.dir, 'seeds');
-  await bakeSeeds({ manifest: { repos: { [REPO]: { revision: git(w.upstream, 'rev-parse', 'main'), setup_hash: 'a'.repeat(16) } } },
-    seeds, origin: `file://${w.base}`, exec: execFor([]), auth: () => ({}), log: () => {} });
+  const { seed } = await bake(w);
   await writeFile(join(work, 'left-over'), '');
-  assert.doesNotMatch(runHook(hookEnv(work, seeds, w.base)), /seeded/);
+  assert.doesNotMatch(runHook(hookEnv(work, seed, w.base)), /seeded/);
   assert.deepEqual(await readdir(work), ['left-over']);
 });
 
 test('a seed missing objects costs the job its seed, never its checkout', async (t) => {
   const w = await world(t);
-  const seeds = join(w.dir, 'seeds'), seed = join(seeds, `${SLUG}.git`);
+  const { seed } = await bake(w);
   const revision = git(w.upstream, 'rev-parse', 'main');
-  await bakeSeeds({ manifest: { repos: { [REPO]: { revision, setup_hash: 'a'.repeat(16) } } },
-    seeds, origin: `file://${w.base}`, exec: execFor([]), auth: () => ({}), log: () => {} });
   // Gone: the seed holds its HEAD commit and nothing else, so the hook seeds the workspace but its tree is missing.
   const body = execFileSync('git', ['-C', seed, 'cat-file', 'commit', 'HEAD']);
   await rm(join(seed, 'objects'), { recursive: true, force: true });
@@ -202,11 +209,28 @@ test('a seed missing objects costs the job its seed, never its checkout', async 
   assert.equal(execFileSync('git', ['-C', seed, 'hash-object', '-w', '-t', 'commit', '--stdin'], { input: body, encoding: 'utf8' }).trim(), revision);
   const seeded = join(w.dir, 'seeded'), empty = join(w.dir, 'empty');
   for (const work of [seeded, empty]) await mkdir(work);
-  assert.match(runHook(hookEnv(seeded, seeds, w.base)), /seeded/);
+  assert.match(runHook(hookEnv(seeded, seed, w.base)), /seeded/);
   // checkout's reset fails on the missing tree, and it starts the repository again, as in an empty workspace.
   checkout(seeded, w.base, { sha: revision, branch: 'main', depth: 1 });
   checkout(empty, w.base, { sha: revision, branch: 'main', depth: 1 });
   assert.ok(!existsSync(join(seeded, '.git/objects/info/alternates')));
   const [a, b] = [state(seeded), state(empty)];
   for (const key of Object.keys(a)) assert.equal(a[key], b[key], key);
+});
+
+test('a job container is given its own repository\'s seed alone, read-only, and none whose name differs', async (t) => {
+  const w = await world(t);
+  const { seeds, seed } = await bake(w);
+  const logs = [];
+  const select = (repo) => selectSeed(repo, { seeds, log: (m) => logs.push(m) });
+  assert.equal(await select(REPO), seed);
+  assert.equal(await select(REPO.toUpperCase()), seed); // GitHub's names are case-insensitive, as the job image's label
+  assert.equal(await select('Owner/Repo-js'), null); // the same slug, another repository
+  assert.equal(await select('Owner/Other'), null);
+  assert.equal(await select(undefined), null); // a launcher that names no repository
+  assert.deepEqual(logs, [`seed ${seed}`, `seed ${seed}`, `seed: none (${seed} is another repository's)`, 'seed: none in the image']);
+  const args = jobRunArgs({ name: 'n', cpus: 2, seed }).join(' ');
+  assert.match(args, new RegExp(` -v ${seed}:${SEED_MOUNT}:ro -e CI_KIT_SEED=${SEED_MOUNT} `));
+  assert.doesNotMatch(jobRunArgs({ name: 'n', cpus: 2 }).join(' '), /seed/i);
+  assert.ok(!SEED_MOUNT.startsWith(`${CACHE}/`) && !SEEDS.startsWith(`${CACHE}/`), 'no seed under the cache every job mounts');
 });

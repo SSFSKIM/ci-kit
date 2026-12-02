@@ -7,7 +7,7 @@
 import { pathToFileURL } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { prepareContainer, docker, selectJobImage } from '../../pool/vm/container.mjs';
+import { prepareContainer, docker, selectJobImage, selectSeed } from '../../pool/vm/container.mjs';
 import { jobRunArgs, arrivingPlacement, vmMode, smokeVerdict } from './run.mjs';
 import { smokeJobImages } from '../../pool/bake/job-images.mjs';
 import { watchGitTransfers } from '../../pool/vm/git-watchdog.mjs';
@@ -45,7 +45,7 @@ export function placementOf(meta) {
   });
 }
 
-export async function runGuest({ meta, log, report, prepareContainer, docker, smokeJobImages, selectJobImage, watchGitTransfers, cpus }) {
+export async function runGuest({ meta, log, report, prepareContainer, docker, smokeJobImages, selectJobImage, selectSeed, watchGitTransfers, cpus }) {
   const name = await meta('name');
   const mode = vmMode({ jit: await meta('attributes/ci-kit-jit'), smoke: await meta('attributes/ci-kit-smoke') });
   log(`${name}: ${mode.kind}`);
@@ -71,15 +71,17 @@ export async function runGuest({ meta, log, report, prepareContainer, docker, sm
     return;
   }
   const jit = await meta('attributes/ci-kit-jit');
-  const image = await selectJobImage(await meta('attributes/ci-kit-repo'), { log });
+  const repo = await meta('attributes/ci-kit-repo');
+  const image = await selectJobImage(repo, { log });
+  const seed = await selectSeed(repo, { log });
   const stopWatching = watchGitTransfers(name, { log });
-  const { code } = await docker(jobRunArgs({ name, cpus, image, placement }), { env: { CI_KIT_JIT: jit } }).finally(stopWatching);
+  const { code } = await docker(jobRunArgs({ name, cpus, image, placement, seed }), { env: { CI_KIT_JIT: jit } }).finally(stopWatching);
   log(`job container exited ${code}`);
   await report('job', `exit:${code}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  runGuest({ meta, log, report, prepareContainer, docker, smokeJobImages, selectJobImage, watchGitTransfers,
+  runGuest({ meta, log, report, prepareContainer, docker, smokeJobImages, selectJobImage, selectSeed, watchGitTransfers,
     cpus: availableParallelism() })
     .catch(async (err) => {
       log(`failed: ${err.message}`);

@@ -1,10 +1,11 @@
 // Host effects shared by ephemeral VM guests. Secrets reach Docker by environment, never by command line.
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdir, chown } from 'node:fs/promises';
+import { mkdir, chown, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { availableParallelism } from 'node:os';
-import { workDir, IMAGE } from '../agent/docker.mjs';
-import { jobImage } from '../bake/manifest.mjs';
+import { workDir, IMAGE, SEEDS } from '../agent/docker.mjs';
+import { jobImage, repoSlug } from '../bake/manifest.mjs';
 import { jobRunArgs, METADATA_BLOCK } from './run.mjs';
 import { watchGitTransfers } from './git-watchdog.mjs';
 
@@ -24,6 +25,19 @@ export async function selectJobImage(repo, { exec = sh, log = console.log } = {}
   } catch { return selected(IMAGE, 'repository image unavailable'); }
   if (label.toLowerCase() !== repo.toLowerCase()) return selected(IMAGE, 'repository image lacks matching CI_KIT_REPO');
   return selected(image);
+}
+
+// The seed of the job's repository (pool/bake/seeds.mjs), for jobRunArgs to mount, or null. As with the job image, a
+// normalized name proves nothing: the seed's recorded repository must be this one, else no seed is mounted at all.
+export async function selectSeed(repo, { seeds = SEEDS, log = console.log } = {}) {
+  if (!repo) return null;
+  const dir = join(seeds, `${repoSlug(repo)}.git`);
+  let named;
+  try { named = (await readFile(join(dir, 'ci-kit-repo'), 'utf8')).trim(); }
+  catch { log('seed: none in the image'); return null; }
+  if (named.toLowerCase() !== repo.toLowerCase()) { log(`seed: none (${dir} is another repository's)`); return null; }
+  log(`seed ${dir}`);
+  return dir;
 }
 
 export async function prepareContainer(name, { exec = sh, makeDir = mkdir, own = chown, blockIpv6 = false } = {}) {
@@ -56,10 +70,11 @@ export function docker(args, { env = {}, capture = false, spawnProcess = spawn }
 // Attach preserves the job's serial-console output; wait supplies its actual exit status even on attach errors.
 // onGitRecord receives each git watchdog record as it is made (pool/vm/git-watchdog.mjs).
 export async function runContainer({ name, repo, jit, smoke, placement, onStarted, onGitRecord, log = console.log, cpus = availableParallelism() },
-  { exec = sh, runDocker = docker, watch = watchGitTransfers } = {}) {
+  { exec = sh, runDocker = docker, watch = watchGitTransfers, seedFor = selectSeed } = {}) {
   const image = smoke ? IMAGE : await selectJobImage(repo, { exec, log });
   if (smoke) log(`job image ${image}`);
-  const args = jobRunArgs({ name, cpus, smoke, image, placement });
+  const seed = smoke ? null : await seedFor(repo, { log });
+  const args = jobRunArgs({ name, cpus, smoke, image, placement, seed });
   args.splice(args.indexOf('--rm'), 1, '--detach');
   const started = await exec('docker', args, { env: { ...process.env, CI_KIT_JIT: jit ?? '' }, timeout: 60_000 });
   if (!started.stdout.trim()) throw new Error('container did not start');
