@@ -1356,3 +1356,22 @@ test('runs the status-filtered listings miss are found on the newest page of all
   assert.equal(out.launched.length, 1);
   assert.deepEqual(read, [a.run_id]);
 });
+
+test('a failed read of the newest page leaves the filtered listings standing', async () => {
+  const { w, launcher } = setup();
+  w.sim.queue(SBX, L(4), { name: 'a' });
+  w.github.recentRuns = async () => { throw new Error('502 Bad Gateway'); };
+  const out = await launcher.tick();
+  assert.equal(out.launched.length, 1);
+});
+
+test('a run on the newest page and in a filtered listing is kept as its newest attempt', async () => {
+  const { w, launcher } = setup();
+  const a = w.sim.queue(SBX, L(4), { name: 'a' });
+  const run = w.gh.runs.find((r) => r.id === a.run_id);
+  run.run_attempt = 2;
+  w.github.recentRuns = async () => [{ ...run, run_attempt: 1 }]; // read in parallel, before the rerun showed
+  const prep = { time: (_name, f) => f() };
+  const runs = await launcher.readRepo(SBX, prep).runs;
+  assert.deepEqual(runs.map((r) => [r.id, r.attempt]), [[a.run_id, 2]]);
+});

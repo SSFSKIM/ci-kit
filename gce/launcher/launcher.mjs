@@ -270,10 +270,20 @@ export class Launcher {
         const [filtered, recent] = await Promise.all([
           (async () => [...(await preparation.time('github.runs.queued', () => this.gh.runsByStatus(repo, 'queued'), { repo })),
             ...(await preparation.time('github.runs.in_progress', () => this.gh.runsByStatus(repo, 'in_progress'), { repo }))])(),
-          preparation.time('github.runs.recent', () => this.gh.recentRuns(repo), { repo }),
+          // A failed cover read leaves the filtered listings standing: it is a cover, not the source.
+          preparation.time('github.runs.recent', () => this.gh.recentRuns(repo), { repo }).catch((err) => {
+            this.log(`recent runs of ${repo}: ${err.message}`);
+            return [];
+          }),
         ]);
-        const all = [...filtered, ...recent.filter((run) => run.status === 'queued' || run.status === 'in_progress')];
-        return [...new Map(all.map((run) => [run.id, run])).values()]; // one that started between is in both
+        // A run in several listings (one that started between them, or on the cover page too) is read once, as its
+        // newest attempt: the cover page is read in parallel and can hold an attempt a filtered listing has moved past.
+        const byId = new Map();
+        for (const run of [...recent.filter((r) => r.status === 'queued' || r.status === 'in_progress'), ...filtered]) {
+          const had = byId.get(run.id);
+          if (!had || (run.run_attempt ?? 1) >= (had.run_attempt ?? 1)) byId.set(run.id, run);
+        }
+        return [...byId.values()];
       } catch (err) {
         this.log(`runs of ${repo}: ${err.message}`);
         return null;
