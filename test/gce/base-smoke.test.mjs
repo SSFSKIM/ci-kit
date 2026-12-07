@@ -20,7 +20,8 @@ function fixture(t) {
   for (const version of ['22.1.0', '24.1.0']) executable(join(root, `toolcache/node/${version}/x64/bin/node`), `exec '${process.execPath}' "$@"`);
   executable(join(bin, 'nproc'), 'echo 2');
   executable(join(bin, 'id'), 'echo runner');
-  executable(join(bin, 'getent'), 'exit 0');
+  // A .localhost name resolves to loopback as nss-myhostname answers it (getent ahostsv4's line), unless the image lost it.
+  executable(join(bin, 'getent'), 'if [[ $1 == ahostsv4 && $2 == *.localhost ]]; then [[ ${LOCALHOST_NAMES:-1} == 1 ]] || exit 2; echo "127.0.0.1       STREAM $2"; fi; exit 0');
   executable(join(bin, 'curl'), '[[ "$*" != *169.254.169.254* && "$*" != *fd00:ec2::* ]] || [[ ${METADATA_OPEN:-0} == 1 ]]');
   for (const command of ['zsh', 'dpkg', 'jq']) executable(join(bin, command), 'exit 127');
   const script = readFileSync(new URL('../../gce/vm/smoke.sh', import.meta.url), 'utf8')
@@ -45,4 +46,10 @@ test('base smoke still refuses a reachable metadata endpoint', t => {
   const result = fixture(t)({ METADATA_OPEN: '1' });
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stdout, /ci-kit smoke: failed:metadata-refused/);
+});
+
+test('base smoke fails an image whose .localhost names do not resolve to loopback', t => {
+  const result = fixture(t)({ LOCALHOST_NAMES: '0' });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /ci-kit smoke: failed:localhost-names/);
 });
