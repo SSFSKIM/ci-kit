@@ -857,7 +857,9 @@ and script bytes come through the contents API at one pinned default-branch comm
 `setupHash` as a bake. Missing config or no declaration is `none`, matching an absent image label/tag. It compares
 against the newest **ready** GCE image in the configured family and the newest available, ready pool AMI in **every**
 configured EC2 account (disabled accounts still receive bakes). A missing ready image is stale. API/validation
-failures are errors, not missing declarations. All equal logs `bake: images current` and exits without resolving the
+failures are errors, not missing declarations. One exception keeps the other providers checked: an EC2 account whose
+images cannot be read (its role's access lost) logs `bake: ec2/<account>: its images could not be read (<error>); not
+checked` and is neither stale nor current; the rest are compared and baked as below, and the execution then fails. All equal logs `bake: images current` and exits without resolving the
 full bake manifest or making a builder. Otherwise each changed repository is logged as
 `bake: stale <owner/repo> on <gce|ec2/account>: <image hash> -> <default-branch hash>` (a missing provider image logs
 `bake: stale <provider>: no ready image`), then this same execution continues through the ordinary bake **for the
