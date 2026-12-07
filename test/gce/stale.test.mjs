@@ -165,6 +165,16 @@ test('an EC2 account whose images cannot be read is unread, neither stale nor cu
   assert.doesNotMatch(f.logs.join('\n'), /images current/, 'an unread provider is not current');
 });
 
+test('an unread EC2 account beside current images bakes nothing and is not reported current', async () => {
+  const f = fixture({ accounts: [{ account: '123' }, { account: '456' }] });
+  f.options.awsFor = account => ({ ec2: { send: async () => {
+    if (account.account === '123') throw new Error('Not authorized to perform sts:AssumeRoleWithWebIdentity');
+    return { Images: [ami()] };
+  } } });
+  assert.deepEqual(await checkStale(f.options), { stale: [], unread: ['ec2/123'] });
+  assert.doesNotMatch(f.logs.join('\n'), /images current/);
+});
+
 test('a check that reads everything reports no unread provider', async () => {
   const f = fixture();
   assert.deepEqual(await checkStale(f.options), { stale: [], unread: [] });
