@@ -43,6 +43,7 @@ check node22 node_runs 22
 check node24 node_runs 24
 check workdir writable "$CI_KIT_WORK"
 check dns getent hosts github.com
+check localhost-names sh -c "getent ahostsv4 ci-kit-smoke.localhost | grep -q '^127\\.0\\.0\\.1 '"
 check egress curl -sf --max-time 15 -o /dev/null https://api.github.com/zen
 check metadata-refused metadata_refused
 echo 'ci-kit smoke: ok'

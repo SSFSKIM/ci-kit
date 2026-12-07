@@ -11,8 +11,13 @@ RUN apt-get update \
       libgtk-3-0t64 libnss3 libnspr4 libasound2t64 libgbm1 libdrm2 libxss1 libxtst6 libxshmfence1 libxkbcommon0 \
       libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdbus-1-3 libpango-1.0-0 libcairo2 \
       libx11-xcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 libxcb-dri3-0 libsecret-1-0 libnotify4 \
-      libglib2.0-0t64 libgl1 libegl1 xdg-utils fonts-liberation fonts-noto-color-emoji \
+      libglib2.0-0t64 libgl1 libegl1 xdg-utils fonts-liberation fonts-noto-color-emoji libnss-myhostname \
  && rm -rf /var/lib/apt/lists/*
+# Names under .localhost resolve to loopback, as on GitHub's hosted runners (systemd-resolved there): a job's Chromium
+# does this itself, but Node's lookups (a test's route.fetch to an app.localhost origin) go through glibc, and the VM's DNS
+# answers NXDOMAIN. nss-myhostname answers them before dns; the build fails if it does not.
+RUN sed -i -E 's/^hosts:.*/hosts:          files myhostname dns/' /etc/nsswitch.conf \
+ && getent ahostsv4 ci-kit.localhost | grep -q '^127\.0\.0\.1 '
 
 COPY entrypoint.sh /usr/local/bin/ci-kit-entrypoint
 COPY job-started.sh /usr/local/bin/ci-kit-job-started.sh

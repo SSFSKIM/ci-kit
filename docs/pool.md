@@ -662,7 +662,7 @@ CI_KIT_COMMIT=$(git rev-parse HEAD) node gce/bake/bake.mjs     # default commit:
    that family to pass in at least one placement (a smoke proves the machine it booted, not the rest of its
    placement's map), so a family whose every placement was skipped fails the bake. The job
    unit runs `gce/vm/smoke.sh` in a job container: vCPUs, user, isolation, the runner, Node 22
-   and 24, the work directory, DNS, egress, and the metadata server refused. It reports
+   and 24, the work directory, DNS, `*.localhost` names on loopback, egress, and the metadata server refused. It reports
    `ci-kit/smoke=ok|failed:<check>` and powers off.
 5. It runs the real job on a VM booted from the image in the first placement that takes it. When every family's
    smoke and the real job passed, the image is labelled `ci-kit-ready=true`; the launcher uses only ready images (never
