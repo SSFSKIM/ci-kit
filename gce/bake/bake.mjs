@@ -319,13 +319,15 @@ async function main() {
   const accounts = ec2Config?.accounts ?? [];
   // A stale check continues here, in this execution, for the providers it found stale; the weekly/manual bake
   // remains unconditional and bakes every provider.
-  let only;
+  // An EC2 account the check could not read fails the execution, after the providers it could read are handled.
+  let only, unread = [];
+  const failUnread = () => { if (unread.length) throw new Error(`bake: not checked: ${unread.join(', ')} (its images could not be read, above)`); };
   if (process.env.CI_KIT_BAKE_IF_STALE === '1') {
-    only = await checkStale({
+    ({ stale: only, unread } = await checkStale({
       cfg, gce, gh: contents, accounts, token: googleToken,
       execution: process.env.CLOUD_RUN_EXECUTION, job: process.env.CLOUD_RUN_JOB, log,
-    });
-    if (!only.length) return;
+    }));
+    if (!only.length) return failUnread();
   }
   const sha = process.env.CI_KIT_COMMIT || (await mainHead());
   const runId = process.env.CI_KIT_BAKE_RUN || bakeRunId(new Date());
@@ -350,6 +352,7 @@ async function main() {
     },
   });
   log(`done: ${only ? only.join(', ') : 'every configured provider'} passed smoke and its real sandbox job`);
+  failUnread();
 }
 
 // Both sides canonical: argv[1] is the path as typed, the module URL is resolved through symlinks.

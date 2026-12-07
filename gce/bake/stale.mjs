@@ -47,8 +47,11 @@ async function newestReadyAmi(ec2) {
     .sort((a, b) => Date.parse(b.CreationDate) - Date.parse(a.CreationDate))[0];
 }
 
-// Returns the stale providers' names ('gce', 'ec2/<account>'): the same execution bakes exactly those, so one
-// provider's failing bake does not rebuild the other's current image every hour (#227). [] is a successful no-op.
+// Returns { stale, unread }. stale names the providers to bake ('gce', 'ec2/<account>'): the same execution bakes
+// exactly those, so one provider's failing bake does not rebuild the other's current image every hour (#227); an
+// empty stale is a no-op. unread names the EC2 accounts whose images could not be read: neither stale nor current,
+// and the caller fails the execution for them once the others are handled, so one account's lost access does not
+// stop every other provider's check (12-04: the AWS role's trust failed, and each hourly check failed whole).
 // Every configured account is checked, even one disabled for job placement: bakeProviders still bakes those.
 export async function checkStale({ cfg, gce, gh, accounts, token, execution, job,
   listExecutions = job => listBakeExecutions({ project: cfg.project, job, token }),
@@ -61,14 +64,22 @@ export async function checkStale({ cfg, gce, gh, accounts, token, execution, job
   const running = executions.filter(e => !e.name.endsWith(`/jobs/${self}`) && !finished(e));
   if (running.length) {
     log(`bake: skipped; ${running.map(e => e.name).join(', ')} still running`);
-    return [];
+    return { stale: [], unread: [] };
   }
   const repos = await resolveRepos({ gh, repos: cfg.repos });
   const gceImage = newestReadyImage(await gce.images('labels.ci-kit=gce-image'), cfg.image_family);
   const images = [{ provider: 'gce', image: gceImage, hashes: gceImage?.labels, key: repo => `ci-kit-setup-${repoSlug(repo)}` }];
+  const unread = [];
   for (const account of accounts) {
-    const image = await newestReadyAmi(awsFor(account).ec2);
-    images.push({ provider: `ec2/${account.account}`, image, hashes: image && tagsOf(image), key: repo => `ci-kit-setup:${repo}` });
+    const provider = `ec2/${account.account}`;
+    let image;
+    try { image = await newestReadyAmi(awsFor(account).ec2); }
+    catch (error) {
+      log(`bake: ${provider}: its images could not be read (${error.message}); not checked`);
+      unread.push(provider);
+      continue;
+    }
+    images.push({ provider, image, hashes: image && tagsOf(image), key: repo => `ci-kit-setup:${repo}` });
   }
   const stale = new Set();
   for (const { provider, image, hashes, key } of images) {
@@ -85,6 +96,6 @@ export async function checkStale({ cfg, gce, gh, accounts, token, execution, job
       stale.add(provider);
     }
   }
-  if (!stale.size) log('bake: images current');
-  return [...stale];
+  if (!stale.size && !unread.length) log('bake: images current');
+  return { stale: [...stale], unread };
 }
