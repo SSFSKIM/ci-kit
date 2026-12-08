@@ -148,6 +148,16 @@ installs the cached file instead of asking the redirect again, which could repla
 removed from Homebrew's cache and the install asked again. The checksum is never skipped: Homebrew verifies every file
 it installs.
 
+Every Homebrew call the action makes reads a curl configuration of the action's own. It is a file in `RUNNER_TEMP`
+that `HOMEBREW_CURLRC` names, layered over any configuration the runner already gives Homebrew, and nothing else in the
+step sees it. Under it, a transfer slower than 500 KB/s for a minute fails. A cask download that fails this way counts
+as a failed try, as a refused checksum does, but nothing is removed from Homebrew's cache. The first such refusal
+searches the Metalink's mirrors, as above, only when Homebrew holds no file for the cask. Without the limit, a download
+crawling at a fraction of its usual speed would hold the job to its limit. With it, a crawl costs a try about two
+minutes, so three crawling tries still leave a fallback of the workflow's own time to run. `CI_KIT_SETUP_CURL_SPEED_LIMIT`
+(bytes per second) in the step's environment sets another limit. A formula's bottle download has the same limit and
+Homebrew's own retries, but setup gives it no further try.
+
 #### Repositories with their own workflow
 
 A repository may keep its jobs in its own workflow and use `.github/ci-kit.yml` only for this declaration:
