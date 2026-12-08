@@ -146,7 +146,10 @@ hold() { # under the episode lock: any active reason holds; an alert close owed 
   while IFS= read -r line; do
     [[ -n $line ]] || continue
     if ! grep -Fxq -- "$line" "$noted" 2>/dev/null; then
-      log "quiet window: ignored malformed line in $HOME/.local/state/ci-quiet: $line"
+      case $line in # a drop-in's line is prefixed ci-quiet.d/<name>: (quiet.sh)
+        ci-quiet.d/*) log "quiet window: ignored malformed line in $HOME/.local/state/$line" ;;
+        *) log "quiet window: ignored malformed line in $HOME/.local/state/ci-quiet: $line" ;;
+      esac
       printf '%s\n' "$line" >>"$noted"
     fi
   done <<<"$quiet_invalid"
@@ -272,7 +275,7 @@ desktop_activity
 clock
 note_windows
 [[ -n $name || -n $screen_dialog || -n $display_fault ]] || log "could not read the frontmost app; the episode is unchanged"
-if [[ -n $desktop_in_use || -e $dialog_state || -e $drain_marker || -e $HOME/.local/state/ci-quiet ]] || is_blocked; then
+if [[ -n $desktop_in_use || -e $dialog_state || -e $drain_marker || -e $HOME/.local/state/ci-quiet || -e $HOME/.local/state/ci-quiet.d ]] || is_blocked; then
   if lock_state 0; then
     [[ -z $name && -z $screen_dialog && -z $display_fault ]] || watch_read
     hold

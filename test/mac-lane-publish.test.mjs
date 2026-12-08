@@ -1,7 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -317,4 +317,58 @@ test('windows announce the lanes a quiet line names, and a bad token announces n
     win('2026-11-08T15:00Z', '2026-11-08T16:00Z', ['host'], 'quiet window 15:00Z 16:00Z lanes=host gui sitting'),
     win('2026-11-08T17:00Z', '2026-11-08T18:00Z', both, 'quiet window 17:00Z 18:00Z lanes=host,vm both'),
   ]);
+});
+
+// Drop-ins: every regular file directly in ~/.local/state/ci-quiet.d/, read as more of ci-quiet by the same reader.
+const dropIn = (f, name, text) => f.put(`.local/state/ci-quiet.d/${name}`, text);
+test('a drop-in\'s line in force holds as a quiet-file line does, named by its file, with or without the quiet file', () => {
+  const f = fixture();
+  const dated = '2026-11-08T11:00Z 2026-11-08T13:00Z another scheduler holds the machine';
+  dropIn(f, 'sched', `${dated}\n`);
+  held(f.run(), 'held', 'held', new RegExp(`^quiet window ci-quiet\\.d/sched: ${dated}$`));
+  held(f.run('verdict', '2026-11-08T13:00:00Z'), 'free', 'free', /^$/);
+  for (const [token, host, vm] of [['lanes=host ', 'held', 'free'], ['lanes=vm ', 'free', 'held']]) {
+    const line = `11:00Z 13:00Z ${token}gui sitting`;
+    dropIn(f, 'sched', line); held(f.run(), host, vm, new RegExp(`^quiet window ci-quiet\\.d/sched: ${line}$`));
+  }
+  dropIn(f, 'sched', '# comment\n\nbroken'); held(f.run(), 'held', 'held', /^quiet file invalid: ci-quiet\.d\/sched: broken$/);
+  f.put('.local/state/ci-quiet', '11:00Z 13:00Z owner\nbroken');
+  dropIn(f, 'sched', '11:30Z 12:30Z lanes=vm bench');
+  dropIn(f, 'another', `${dated}\nbroken`);
+  held(f.run(), 'held', 'held', new RegExp('^quiet window 11:00Z 13:00Z owner; '
+    + `quiet window ci-quiet\\.d/another: ${dated}; quiet window ci-quiet\\.d/sched: 11:30Z 12:30Z lanes=vm bench; `
+    + 'quiet file invalid: broken ci-quiet\\.d/another: broken$'));
+});
+test('dotfiles and names ending in .tmp, .new or ~ hold nothing, so a write renamed into place holds only once renamed', () => {
+  const f = fixture();
+  const dir = join(f.home, '.local/state/ci-quiet.d');
+  mkdirSync(dir, { recursive: true });
+  held(f.run(), 'free', 'free', /^$/);
+  f.put('.local/state/ci-quiet', '11:00Z 13:00Z owner');
+  held(f.run(), 'held', 'held', /^quiet window 11:00Z 13:00Z owner$/);
+  rmSync(join(f.home, '.local/state/ci-quiet'));
+  const line = '2026-11-08T11:00Z 2026-11-08T13:00Z another scheduler';
+  for (const name of ['.sched.tmp', '.sched', 'sched.tmp', 'sched.new', 'sched~', 'nested/sched']) dropIn(f, name, line);
+  const v = f.run('compute');
+  held(v, 'free', 'free', /^$/);
+  assert.deepEqual(v.windows, []);
+  renameSync(join(dir, '.sched.tmp'), join(dir, 'sched'));
+  held(f.run(), 'held', 'held', new RegExp(`^quiet window ci-quiet\\.d/sched: ${line}$`));
+});
+test('windows announce drop-in declarations by their file, after the quiet file\'s', () => {
+  const f = fixture();
+  f.put('.local/state/ci-quiet', '15:00Z 16:00Z semis');
+  dropIn(f, 'sched', '2026-11-08T14:00Z 2026-11-08T15:00Z lanes=vm bench\n2026-11-08T10:00Z 2026-11-08T11:00Z ended\nbroken');
+  dropIn(f, '.sched.new', '17:00Z 18:00Z not yet renamed');
+  const sched = win('2026-11-08T14:00Z', '2026-11-08T15:00Z', ['vm'], 'quiet window ci-quiet.d/sched: 2026-11-08T14:00Z 2026-11-08T15:00Z lanes=vm bench');
+  const v = f.run('compute');
+  held(v, 'held', 'held', /^quiet file invalid: ci-quiet\.d\/sched: broken$/);
+  assert.deepEqual(v.windows, [sched, win('2026-11-08T15:00Z', '2026-11-08T16:00Z', both, 'quiet window 15:00Z 16:00Z semis')]);
+  rmSync(join(f.home, '.local/state/ci-quiet'));
+  assert.deepEqual(f.run('compute').windows, [sched]);
+});
+test('an unreadable drop-in fails closed, as an unreadable quiet file does', { skip: process.getuid?.() === 0 }, () => {
+  const f = fixture(); dropIn(f, 'sched', '10:00Z 11:00Z ended');
+  chmodSync(join(f.home, '.local/state/ci-quiet.d/sched'), 0);
+  held(f.run(), 'held', 'held', /cannot read ci-quiet/);
 });

@@ -76,7 +76,7 @@
 #      queued than it can take (one);
 #   3. nothing holds the lane: no vm-hold.<owner>, no vm-pause in force, and no claim (vm-claim.sh claims, read under
 #      the desktop lock: clear only when it exits 0 and prints nothing), and no quiet window in ~/.local/state/ci-quiet
-#      that holds the VM lane (one without lanes= holds both);
+#      or its drop-ins (ci-quiet.d/) that holds the VM lane (one without lanes= holds both);
 #   4. no guest exists: vm-reserved absent, and no `tart run` process names a maws-vm-* VM (options may precede or
 #      follow the VM operand; a maintenance VM keeps the lane shut,
 #      logged once per change and alerted after CI_KIT_VM_MAINTENANCE_ALERT s, 600);

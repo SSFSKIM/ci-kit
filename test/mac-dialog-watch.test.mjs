@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFileSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -514,6 +514,23 @@ test('a quiet window drains even without a desktop read, and removing its declar
   assert.match(d.watch('').marker, /coordinator update/);
   quietSchedule(d, '');
   assert.equal(d.watch('').marker, null);
+});
+
+test('a drop-in drains without the quiet file, named by its file; its malformed lines are logged with its path', () => {
+  const d = desktop();
+  const dir = join(d.dir, '.local/state/ci-quiet.d');
+  mkdirSync(dir, { recursive: true });
+  assert.equal(d.watch(terminal).marker, null, 'an empty directory holds nothing');
+  writeFileSync(join(dir, '.sched.tmp'), '05:00Z 06:00Z another scheduler\n');
+  assert.equal(d.watch(terminal).marker, null, 'a write not yet renamed into place holds nothing');
+  renameSync(join(dir, '.sched.tmp'), join(dir, 'sched'));
+  writeFileSync(join(dir, 'other'), 'broken\n');
+  const run = d.watch(terminal);
+  assert.match(run.marker, /^held at \S+: quiet window ci-quiet\.d\/sched: 05:00Z 06:00Z another scheduler$/m);
+  assert.deepEqual(run.launchctl, [kill]);
+  assert.ok(run.log.includes(`quiet window: ignored malformed line in ${dir}/other: broken\n`), run.log);
+  rmSync(join(dir, 'sched'));
+  assert.equal(d.watch(terminal).marker, null, 'removing the drop-in releases');
 });
 
 test('while an episode is open the runner is held, an idle runner is stopped, and both are logged', () => {

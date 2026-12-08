@@ -139,7 +139,7 @@ def verdict(home, now):
 
     def quiet():
         nonlocal quiet_host
-        if read(home / ".local/state/ci-quiet") is None:
+        if read(home / ".local/state/ci-quiet") is None and not exists(home / ".local/state/ci-quiet.d"):
             return []
         text = shell('source "$1"; _publish_clock=$2; _publish_instant=$3; '
                      'date() { case "$*" in "-u +%H:%M") echo "$_publish_clock";; '
@@ -258,7 +258,7 @@ def upcoming(home, now):
                 announce(lanes, begin, end, reason(window))
 
     def quiet():
-        if read(home / ".local/state/ci-quiet") is None:
+        if read(home / ".local/state/ci-quiet") is None and not exists(home / ".local/state/ci-quiet.d"):
             return
         for entry in shell('source "$1"; quiet_list', HERE / "hooks/quiet.sh").splitlines():
             kind, begin, end, lanes, line = entry.split("\t", 4)
