@@ -518,8 +518,9 @@ way, while two eval scripts ran there. The claims and holds tell such work to wa
   back to back, so the gaps between jobs are covered too. It holds `until=<UTC, ISO 8601>` and `by=<who, what for>`,
   and its writer removes it when the set ends. An `until` in the past counts as no hold. For a daily window or an on-demand operator drain, the
   operator writes `~/.local/state/ci-quiet` instead: `<HH:MM>Z <HH:MM>Z <who, what for>`, one UTC window per line
-  (the [drain](#the-drain) below). Unlike `ci-hold`, a quiet window also drains CI runners and prevents VM boots, or
-  only one of the two when its line says `lanes=host` or `lanes=vm`.
+  (the [drain](#the-drain) below; another scheduler on the machine writes a drop-in beside it there). Unlike
+  `ci-hold`, a quiet window also drains CI runners and prevents VM boots, or only one of the two when its line says
+  `lanes=host` or `lanes=vm`.
 
 A launcher that runs heavy work on the Mac waits while any is in force, and does well to wait while the 1-minute load
 is 5 or more as well (the guard's own bound):
@@ -555,9 +556,9 @@ runners are restored. Its installation failures warn without failing the complet
 same command. No publisher call runs inside the watcher or runners.
 
 The value is `{"v":1,"at":"2026-11-08T12:00:00Z","host":"free","vm":"held","why":"VM launcher not running","windows":[…]}`.
-`at` is UTC to the second. `windows` says which scheduled holds are in force or coming: every quiet-file declaration
-(daily or dated), fixed lane held window and VM pause window that is active now or starts within the next six hours,
-sorted by `from`, each as
+`at` is UTC to the second. `windows` says which scheduled holds are in force or coming: every quiet declaration
+(daily or dated, `ci-quiet`'s or a drop-in's), fixed lane held window and VM pause window that is active now or starts
+within the next six hours, sorted by `from`, each as
 
 ```json
 {"from":"2026-11-08T23:00Z","until":"2026-11-08T23:50Z","lanes":["host","vm"],"why":"quiet window 23:00Z 23:50Z semis"}
@@ -571,8 +572,8 @@ informational: `host`, `vm` and `why` remain the verdict, decided by each source
 declaration or setting is reported there and announces nothing. The windows are read by a child of their own, after
 the verdict's and under a 10-second bound, so a window reader that fails or hangs cannot change the verdict; the field
 is then absent, which means unknown, not that nothing is coming. Readers that ignore unknown keys need no change; `v`
-stays 1. The quiet file's declarations reach the publisher through `quiet.sh`'s `quiet_list`, the same parser
-`quiet_read` uses.
+stays 1. The quiet declarations, drop-ins included, reach the publisher through `quiet.sh`'s `quiet_list`, the same
+parser `quiet_read` uses.
 
 A verdict change, or a change in `windows` (a window coming within six hours or ending), publishes on the next
 sample; an unchanged value publishes once the last successful value is at least 60 seconds old. This leaves room for minute-sampler phase drift while keeping
@@ -1375,6 +1376,16 @@ that headless guests do not touch; `lanes=vm` keeps guests from booting and leav
 
 Each malformed line holds nothing and is logged once in `mac-runner-hooks.log` (`quiet window: ignored
 malformed line`); `quiet-invalid.lines` beside it remembers which were reported. Other valid lines still apply.
+
+**Drop-ins.** Another scheduler on the machine holds it without editing `ci-quiet`, which has one owner and several
+writers already: a second program editing it by read-modify-write could lose their lines. It writes its own file
+directly in `~/.local/state/ci-quiet.d/`, in exactly `ci-quiet`'s format, and every reader of `ci-quiet` (the drain,
+the VM launcher, `quiet_read` in local launchers, the publisher) reads every regular file there as more of it. Names
+starting with `.` or ending in `.tmp`, `.new` or `~` are skipped, so a writer writes `.<name>.tmp` and renames it over
+`<name>`, and no reader sees half a file. A drop-in's window names its file, `quiet window ci-quiet.d/<name>: <line>`,
+in the marker, the logs and the publication, and a malformed line is logged with the drop-in's path; `ci-quiet`'s
+own lines read and appear exactly as before. The writer removes its file when done, and a dated line that has ended
+holds nothing, so a crashed writer's file expires by itself. A missing or empty directory changes nothing.
 
 The watcher reads the schedule on its usual 60 s tick and uses the same drain, not a second hold: every exclusive and
 shared runner waits on `runner-drained`, idle runners stop on two matching reads, and busy runners stop when their
