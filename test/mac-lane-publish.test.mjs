@@ -367,8 +367,24 @@ test('windows announce drop-in declarations by their file, after the quiet file\
   rmSync(join(f.home, '.local/state/ci-quiet'));
   assert.deepEqual(f.run('compute').windows, [sched]);
 });
-test('an unreadable drop-in fails closed, as an unreadable quiet file does', { skip: process.getuid?.() === 0 }, () => {
-  const f = fixture(); dropIn(f, 'sched', '10:00Z 11:00Z ended');
-  chmodSync(join(f.home, '.local/state/ci-quiet.d/sched'), 0);
-  held(f.run(), 'held', 'held', /cannot read ci-quiet/);
+test('a drop-in that cannot be read, or a directory that cannot be listed, holds both and leaves the quiet file\'s windows announced', { skip: process.getuid?.() === 0 }, () => {
+  const f = fixture(); f.put('.local/state/ci-quiet', '15:00Z 16:00Z semis'); dropIn(f, 'sched', '10:00Z 11:00Z ended');
+  const semis = [win('2026-11-08T15:00Z', '2026-11-08T16:00Z', both, 'quiet window 15:00Z 16:00Z semis')];
+  const dir = join(f.home, '.local/state/ci-quiet.d');
+  for (const [path, mode, restore] of [[join(dir, 'sched'), 0, 0o644], [dir, 0o100, 0o755], [dir, 0o600, 0o755]]) {
+    chmodSync(path, mode);
+    let v;
+    try { v = f.run('compute'); } finally { chmodSync(path, restore); }
+    held(v, 'held', 'held', /cannot read ci-quiet/);
+    assert.deepEqual(v.windows, semis, mode.toString(8));
+  }
+});
+test('windows split records at LF alone, so a drop-in named with another line separator cuts none short', () => {
+  const f = fixture();
+  dropIn(f, 'a\u2028b', '15:00Z 16:00Z odd name');
+  dropIn(f, 'sched', '17:00Z 18:00Z later');
+  const whys = f.run('compute').windows.map((w) => w.why);
+  assert.equal(whys.length, 2, whys.join('\n'));
+  assert.match(whys[0], /^quiet window ci-quiet\.d\/a.+b: 15:00Z 16:00Z odd name$/); // the separator, or ? per byte outside UTF-8
+  assert.equal(whys[1], 'quiet window ci-quiet.d/sched: 17:00Z 18:00Z later');
 });

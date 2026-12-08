@@ -52,10 +52,17 @@ quiet_parse() {
 # read before the directory is listed, so no drop-in changes how it is read; then each drop-in, in name order.
 # Dotfiles and names ending in .tmp, .new or ~ are not drop-ins: a writer's file before its rename into place, or an
 # editor's leftover. A name's non-printing characters become ?, keeping each window one line. False when a file could
-# not be read.
+# not be read or the directory listed. ci-quiet's read runs in the caller's errexit context, as it did before drop-ins.
 quiet_each() {
   local state=$HOME/.local/state file name status=0
-  if [[ -f $state/ci-quiet ]]; then "$1" "$state/ci-quiet" '' || status=1; fi
+  if [[ -f $state/ci-quiet ]]; then
+    "$1" "$state/ci-quiet" ''
+    status=$?
+  fi
+  if [[ -d $state/ci-quiet.d && ! (-r $state/ci-quiet.d && -x $state/ci-quiet.d) ]]; then
+    echo "quiet.sh: cannot list $state/ci-quiet.d" >&2
+    status=1
+  fi
   for file in "$state/ci-quiet.d"/*; do
     name=${file##*/}
     [[ -f $file ]] || continue

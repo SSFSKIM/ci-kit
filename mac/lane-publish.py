@@ -260,7 +260,9 @@ def upcoming(home, now):
     def quiet():
         if read(home / ".local/state/ci-quiet") is None and not exists(home / ".local/state/ci-quiet.d"):
             return
-        for entry in shell('source "$1"; quiet_list', HERE / "hooks/quiet.sh").splitlines():
+        # A file that cannot be read holds through the verdict; every other file's declarations are still announced.
+        # Records end at LF alone: a drop-in's name may carry another line separator.
+        for entry in filter(None, shell('source "$1"; quiet_list || true', HERE / "hooks/quiet.sh").split("\n")):
             kind, begin, end, lanes, line = entry.split("\t", 4)
             lanes, reason = lanes.split(","), f"quiet window {line}"
             if kind == "daily":
