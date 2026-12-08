@@ -50,7 +50,7 @@ const root = process.env.FIXTURE;
 const state = JSON.parse(fs.readFileSync(path.join(root, 'state.json')));
 const curlrc = process.env.HOMEBREW_CURLRC && fs.existsSync(process.env.HOMEBREW_CURLRC) ? fs.readFileSync(process.env.HOMEBREW_CURLRC, 'utf8') : null;
 const mirrors = path.join(root, 'apt-mirrors.txt');
-fs.appendFileSync(path.join(root, 'calls'), JSON.stringify({name, args, frontend: process.env.DEBIAN_FRONTEND, noninteractive: process.env.NONINTERACTIVE, curlrc, mirrors: state.mirrors ? fs.readFileSync(mirrors, 'utf8') : undefined}) + '\\n');
+fs.appendFileSync(path.join(root, 'calls'), JSON.stringify({name, args, frontend: process.env.DEBIAN_FRONTEND, noninteractive: process.env.NONINTERACTIVE, curlrc, curlrcPath: process.env.HOMEBREW_CURLRC || null, mirrors: state.mirrors ? fs.readFileSync(mirrors, 'utf8') : undefined}) + '\\n');
 if (name === 'sudo') {
   if (args.shift() !== '-n') process.exit(99);
   if (args[0] === '--') args.shift();
@@ -103,7 +103,10 @@ if (name === 'brew') {
 if (name === 'xattr') { code = (state.quarantined ?? []).includes(args.at(-1)) ? 0 : 1; out = code ? '' : '0081;test'; }
 process.stdout.write(out); process.stderr.write(err); process.exit(code);
 `;
-  const env = { ...process.env, FIXTURE: root, CI_KIT_SETUP_HASH: '', GITHUB_OUTPUT: '', CI: '', CI_KIT_SETUP_MODE: '', INPUT_ROOT: root, INPUT_INSTALL: 'false', INPUT_SKIP: '', CI_KIT_SETUP_INSTALL_RETRY_S: '0', RUNNER_ENVIRONMENT: '' };
+  // The fakes are named by absolute path, and the fixture comes first on PATH, so no call reaches a real package
+  // manager; Homebrew's auto-update stays off should one ever run.
+  mkdirSync(join(root, 'runner-temp'));
+  const env = { ...process.env, FIXTURE: root, CI_KIT_SETUP_HASH: '', GITHUB_OUTPUT: '', CI: '', CI_KIT_SETUP_MODE: '', INPUT_ROOT: root, INPUT_INSTALL: 'false', INPUT_SKIP: '', CI_KIT_SETUP_INSTALL_RETRY_S: '0', RUNNER_ENVIRONMENT: '', RUNNER_TEMP: join(root, 'runner-temp'), HOMEBREW_NO_AUTO_UPDATE: '1', HOMEBREW_CURLRC: '', PATH: `${root}:${process.env.PATH}` };
   for (const [name, key] of Object.entries({ 'dpkg-query': 'DPKG_QUERY', 'apt-get': 'APT_GET', sudo: 'SUDO', brew: 'BREW', xattr: 'XATTR' })) {
     const path = join(root, name);
     writeFileSync(path, shim, { mode: 0o755 });
@@ -279,6 +282,11 @@ for (const message of ['sudo: a terminal is required to read the password', 'Pas
 }
 
 const CHECKSUM = 'Error: Cask app (1.0) reports different checksum: 00aa\napp: Download failed for app.';
+// Setup's curl configuration, as every Homebrew call reads it, and a cask download curl gave up on as too slow, as
+// Homebrew reports it in Actions (Cask::Download#fetch's message), and plain after a retried transient error.
+const SPEED = 'speed-limit = 500000\nspeed-time = 60\nretry-max-time = 60\n';
+const SLOW = '::error::Download failed on Cask \'app\' with message: Download failed: https://dl.example/app.dmg%0Acurl: (28) Operation too slow. Less than 500000 bytes/sec transferred the last 60 seconds\n::error::app: Download failed for app.';
+const SLOW_PLAIN = 'Error: Download failed on Cask \'app\' with message: Download failed: https://dl.example/app.dmg\nWarning: Problem : HTTP error. Will retry in 1 second. 3 retries left.\ncurl: (28) Operation too slow. Less than 500000 bytes/sec transferred the last 60 seconds\nError: app: Download failed for app.';
 const installs = (f) => f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').length;
 const state = (f, value) => writeFileSync(join(f.root, 'state.json'), JSON.stringify(value));
 test('a cask download that fails its checksum is removed from the cache and asked again, and a later success passes', (t) => {
@@ -305,7 +313,7 @@ test('the install\'s own checksum error counts as a refusal: the download is rem
   successful(r);
   assert.equal(installs(f), 2);
   assert.equal(existsSync(download), false);
-  assert.equal(f.calls().some((c) => c.curlrc), false);
+  assert.equal(f.calls().some((c) => c.curlrc?.includes('connect-to')), false);
   assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 1 of 3\); it is removed/);
 });
 
@@ -318,7 +326,8 @@ test('an install that kept away from the cask\'s host and still failed is asked 
   const r = f.run({ platform: 'darwin' }, { HOMEBREW_CURLRC: join(f.root, 'runner.curlrc') });
   successful(r);
   const port = new URL(server.url).port;
-  assert.deepEqual(f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').map((c) => c.curlrc), ['cacert = /etc/runner-ca.pem', `cacert = /etc/runner-ca.pem\nconnect-to = "127.0.0.1:${port}:127.0.0.1:9"\n`, 'cacert = /etc/runner-ca.pem']);
+  const base = `cacert = /etc/runner-ca.pem\n${SPEED}`;
+  assert.deepEqual(f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').map((c) => c.curlrc), [base, `${base}connect-to = "127.0.0.1:${port}:127.0.0.1:9"\n`, base]);
   assert.match(r.stdout, /::warning::ci-kit setup: the install that kept away from the refused cask's host failed \(try 2 of 3\); it is asked again with every host reachable/);
 });
 
@@ -431,8 +440,8 @@ test('a refused cask whose URL publishes a Metalink gets the file the cask names
   assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 1 of 3\); mirror 127\.0\.0\.1, listed in its Metalink, holds the file the cask names/);
   // The install after the placement cannot reach the cask's URL, so Homebrew keeps the placed file; the first could.
   const port = new URL(server.url).port;
-  assert.deepEqual(f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').map((c) => c.curlrc), [null, `connect-to = "127.0.0.1:${port}:127.0.0.1:9"\n`]);
-  assert.equal(readdirSync(tmpdir()).some((n) => n.startsWith('ci-kit-curlrc-') && existsSync(join(tmpdir(), n, 'curlrc')) && readFileSync(join(tmpdir(), n, 'curlrc'), 'utf8').includes(`:${port}:`)), false, 'the curl config is removed');
+  assert.deepEqual(f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').map((c) => c.curlrc), [SPEED, `${SPEED}connect-to = "127.0.0.1:${port}:127.0.0.1:9"\n`]);
+  assert.deepEqual(readdirSync(join(f.root, 'runner-temp')), [], 'the curl config is removed');
 });
 
 test('a mirror file that fails the cask\'s sha256 is not placed, at most two are downloaded, and the refused download is removed and asked again', async (t) => {
@@ -513,6 +522,98 @@ test('the mirror search has one budget for the install: a cask refused after it 
   assert.match(r.stdout, /cask other: the mirror search has spent its time/);
   assert.equal(existsSync(entries.app) || existsSync(entries.other), false);
   assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app, other failed its checksum \(try 1 of 3\); it is removed from Homebrew's cache and the install asked again/);
+});
+
+test('a cask download curl gave up on as too slow is asked again, nothing of it evicted, and a later success passes', (t) => {
+  const f = fixture(t, { cask: ['app'] });
+  const downloads = join(f.root, 'cache/downloads'), entry = join(downloads, 'abc--app.dmg');
+  mkdirSync(downloads, { recursive: true });
+  writeFileSync(entry, 'cached before this try');
+  writeFileSync(`${entry}.incomplete`, 'half a dmg');
+  state(f, { brewErrors: [SLOW], cacheRoot: join(f.root, 'cache'), cache: { app: entry } });
+  const r = f.run({ platform: 'darwin' });
+  successful(r);
+  assert.equal(r.result.installed, 'cask:app');
+  assert.equal(installs(f), 2);
+  assert.equal(readFileSync(entry, 'utf8'), 'cached before this try');
+  assert.equal(readFileSync(`${entry}.incomplete`, 'utf8'), 'half a dmg', 'Homebrew resumes its own partial download');
+  assert.equal(f.calls().some((c) => c.args[0] === '--cache'), false);
+  assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app was slower than 500000 bytes\/s for 60 s \(try 1 of 3\); the install is asked again/);
+  const plain = fixture(t, { cask: ['app'] }, { brewErrors: [SLOW_PLAIN] });
+  const p = plain.run({ platform: 'darwin' });
+  successful(p);
+  assert.equal(installs(plain), 2);
+  assert.match(p.stdout, /the download of cask app was slower than 500000 bytes\/s for 60 s \(try 1 of 3\); the install is asked again/);
+  // A report of another kind is not one: an error with curl's line under no cask's report fails the step as before.
+  const other = fixture(t, { cask: ['app'] }, { brewErrors: ['Error: app: Download failed for app.\ncurl: (28) Operation too slow.'] });
+  assert.equal(other.run({ platform: 'darwin' }).status, 1);
+  assert.equal(installs(other), 1);
+});
+
+test('a cask download too slow on every try fails the step, naming the cask, the try and the limit', (t) => {
+  const f = fixture(t, { cask: ['app'] }, { brewError: SLOW });
+  const r = f.run({ platform: 'darwin' }, { CI_KIT_SETUP_CURL_SPEED_LIMIT: '250000' });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /the download of cask app was slower than 250000 bytes\/s for 60 s \(try 3 of 3, the last\)\. cask install app failed/);
+  assert.equal(installs(f), 3);
+  assert.match(r.stdout, /the download of cask app was slower than 250000 bytes\/s for 60 s \(try 2 of 3\); the install is asked again/);
+  assert.ok(f.calls().filter((c) => c.name === 'brew').every((c) => c.curlrc === 'speed-limit = 250000\nspeed-time = 60\nretry-max-time = 60\n'));
+});
+
+test('every Homebrew call setup makes reads its curl configuration, and nothing else it runs does; normal tries and checksum retries are as they were', (t) => {
+  const f = fixture(t, { brew: ['hello'], cask: ['app'], script: 'setup.sh', install: 'echo "install:${HOMEBREW_CURLRC:-none}" >> env-seen' });
+  f.script('echo "script:${HOMEBREW_CURLRC:-none}" >> env-seen\n');
+  const download = join(f.root, 'app--1.0.dmg');
+  writeFileSync(download, 'archive');
+  state(f, { brewErrors: ['', CHECKSUM, ''], cache: { app: download } });
+  const r = f.run({ platform: 'darwin', install: true });
+  successful(r);
+  assert.equal(r.result.installed, 'brew:hello cask:app');
+  assert.deepEqual(f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').map((c) => c.args), [['install', 'hello'], ['install', '--cask', 'app'], ['install', '--cask', 'app']]);
+  assert.equal(existsSync(download), false);
+  assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app failed its checksum \(try 1 of 3\); it is removed from Homebrew's cache and the install asked again/);
+  const brewCalls = f.calls().filter((c) => c.name === 'brew');
+  assert.ok(brewCalls.length > 3 && brewCalls.every((c) => c.curlrc === SPEED && c.curlrcPath.startsWith(join(f.root, 'runner-temp') + '/')), JSON.stringify(brewCalls));
+  assert.deepEqual(readFileSync(join(f.root, 'env-seen'), 'utf8').trim().split('\n'), ['script:none', 'install:none']);
+  assert.deepEqual(readdirSync(join(f.root, 'runner-temp')), [], 'the curl config is removed');
+  const linux = fixture(t, { apt: ['zsh'], brew: ['hello'] });
+  successful(linux.run());
+  assert.ok(linux.calls().length && linux.calls().every((c) => c.curlrcPath === null));
+});
+
+test('a too-slow download\'s first refusal takes the file the cask names from its Metalink\'s mirrors only when Homebrew holds none for it', async (t) => {
+  const server = await mirrors(t, { 'good/app.dmg': NAMED });
+  writeFileSync(join(server.dir, 'app.dmg.meta4'), metalink({ size: NAMED.length, sha256: sha(NAMED), urls: [[1, `${server.url}/good/app.dmg`]] }));
+  const slowCask = (held) => {
+    const f = fixture(t, { cask: ['app'] });
+    const downloads = join(f.root, 'cache/downloads'), entry = join(downloads, 'abc--app.dmg');
+    mkdirSync(downloads, { recursive: true });
+    writeFileSync(`${entry}.incomplete`, 'half a dmg');
+    if (held) writeFileSync(entry, held);
+    state(f, { brewErrors: [SLOW], cacheRoot: join(f.root, 'cache'), cache: { app: entry }, info: { app: { token: 'app', url: `${server.url}/app.dmg`, sha256: sha(NAMED) } } });
+    return { ...f, entry, r: f.run({ platform: 'darwin' }) };
+  };
+  const placed = slowCask();
+  successful(placed.r);
+  assert.equal(readFileSync(placed.entry, 'utf8'), NAMED);
+  assert.deepEqual(readdirSync(dirname(placed.entry)).sort(), ['abc--app.dmg', 'abc--app.dmg.incomplete'], 'no staging file is left');
+  assert.match(placed.r.stdout, /::warning::ci-kit setup: the download of cask app was slower than 500000 bytes\/s for 60 s \(try 1 of 3\); mirror 127\.0\.0\.1, listed in its Metalink, holds the file the cask names/);
+  assert.match(placed.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').at(-1).curlrc, /^speed-limit = 500000\n.*connect-to = /s);
+  const held = slowCask('cached before this try');
+  successful(held.r);
+  assert.equal(readFileSync(held.entry, 'utf8'), 'cached before this try');
+  assert.match(held.r.stdout, /cask app: Homebrew holds a file for it already, which stays; its mirrors are not tried/);
+  assert.match(held.r.stdout, /::warning::ci-kit setup: the download of cask app was slower than 500000 bytes\/s for 60 s \(try 1 of 3\); the install is asked again/);
+  const linked = fixture(t, { cask: ['app'] });
+  const linkDir = join(linked.root, 'cache/downloads'), linkEntry = join(linkDir, 'abc--app.dmg');
+  mkdirSync(linkDir, { recursive: true });
+  symlinkSync(join(linked.root, 'gone.dmg'), linkEntry);
+  state(linked, { brewErrors: [SLOW], cacheRoot: join(linked.root, 'cache'), cache: { app: linkEntry }, info: { app: { token: 'app', url: `${server.url}/app.dmg`, sha256: sha(NAMED) } } });
+  const lr = linked.run({ platform: 'darwin' });
+  successful(lr);
+  assert.equal(lstatSync(linkEntry).isSymbolicLink(), true, 'a dangling link Homebrew holds stays');
+  assert.deepEqual(readdirSync(linkDir), ['abc--app.dmg'], 'no staging file is left');
+  assert.deepEqual(server.requests(), ['GET /app.dmg.meta4', 'HEAD /good/app.dmg', 'GET /good/app.dmg', 'GET /app.dmg.meta4', 'GET /app.dmg.meta4']);
 });
 
 test('a package-manager query failure is not mistaken for an empty image', (t) => {

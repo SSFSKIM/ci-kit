@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
-import { mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
@@ -41,8 +41,22 @@ const APT_BUDGET_MIN_S = 60, APT_BUDGET_RATE = 2e6, APT_MIRROR_TRIES = 3;
 // cache, and a cached file whose size differs from the redirect's Content-Length is downloaded again (a hosted Mac,
 // 2026-12-01: the placed file passed the fetch, then the install drew the re-released one). So the install after a
 // placement runs with curl unable to reach the cask's host (HOMEBREW_CURLRC, connect-to an unused local port), and
-// Homebrew, when that request fails, uses the download it has cached, verifying it against the cask.
-const CASK_CHECKSUM_TRIES = 3;
+// Homebrew, when that request fails, uses the download it has cached, verifying it against the cask. Three tries in all,
+// whether a try ends in a refused checksum or a download curl gave up on as too slow.
+const CASK_TRIES = 3;
+// Every Homebrew call setup makes reads a curl configuration of setup's own (HOMEBREW_CURLRC: Homebrew passes the file to
+// curl with --config ahead of its own options, none of which sets these for a download), and nothing else setup runs
+// does. A transfer slower than CURL_SPEED_LIMIT bytes/s for CURL_SPEED_TIME_S fails (curl exits 28, "Operation too
+// slow"), and a cask download that fails so counts as a failed try, as a refused checksum does. On a consumer's hosted
+// Macs (2026-12-06..08) LibreOffice's 300 MB dmg arrived at 20 MB/s at the median of 108 tries and 1.6 MB/s at the
+// slowest that finished, while one download crawled at 140 KB/s for 36 minutes and held its job to its 45-minute limit
+// before any test ran: 500 KB/s is over three times from either. Homebrew asks curl to retry three times
+// (HOMEBREW_CURL_RETRIES), and curl counts a too-slow transfer among what it retries; retry-max-time at the same 60 s
+// keeps those retries for errors that come sooner. Homebrew's download queue asks again only a download that raised
+// DownloadError, which a cask's does not (Cask::Download#fetch reraises it as CaskError): a crawl costs a try about a
+// minute. A transfer just above the limit is not cut, and takes at most its size over the limit (ten minutes for 300 MB). No max-time: one long enough for a large cask at the slowest healthy rate would not save a job.
+// CI_KIT_SETUP_CURL_SPEED_LIMIT sets another limit.
+const CURL_SPEED_LIMIT = 500_000, CURL_SPEED_TIME_S = 60;
 // The mirror search asks at most this many mirrors, in the Metalink's order, and downloads at most two of them (a dmg
 // can be hundreds of MB); a probe has seconds. One install's searches, whatever casks it refused, share a budget of four
 // minutes, past which the evict-and-retry runs: a hosted runner fetches a 300 MB dmg in well under one, and the rest of
@@ -53,6 +67,10 @@ const METALINK_MAX_SIZE = 8 * 2 ** 30;
 const unique = (list) => [...new Set(list)];
 const missingIsNone = (error) => { if (error.code === 'ENOENT') return null; throw error; };
 const lines = (text) => text.split(/\r?\n/).filter(Boolean);
+// Homebrew's report of a cask download curl gave up on below setup's speed limit (exit 28, "Operation too slow"):
+// Cask::Download#fetch's message, then the URL and curl's own lines (a retry's warnings can come first), in an Actions
+// annotation (%0A for its line breaks) or plain, up to the next cask's report.
+const TOO_SLOW = /Download failed on Cask '([a-z0-9][\w@+.-]*)' with message: (?:(?!Download failed on Cask )[\s\S])*?curl: \(28\) Operation too slow/g;
 const escapeMessage = (text) => text.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
 const annotation = (kind, message) => console.log(`::${kind}::${escapeMessage(message)}`);
 // A log line carrying a server's text: no control character survives to start a new line, and neither form of a
@@ -173,8 +191,12 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
   const context = { cwd: root, env };
   // Executable overrides, not shell fragments: tests use real subprocesses without invoking apt or Homebrew.
   const bin = (name, fallback) => env[`CI_KIT_SETUP_${name}`] || fallback;
+  const homebrew = bin('BREW', 'brew');
+  let curlrc; // setup's curl configuration, once written: every Homebrew call reads it, and no other command
+  const speedLimit = Number(env.CI_KIT_SETUP_CURL_SPEED_LIMIT) > 0 ? Number(env.CI_KIT_SETUP_CURL_SPEED_LIMIT) : CURL_SPEED_LIMIT;
   async function attempt(executable, args, label, stream = false, extraEnv = {}) {
-    try { return await command(executable, args, { ...context, env: { ...env, ...extraEnv }, stream }); }
+    const curl = executable === homebrew && curlrc ? { HOMEBREW_CURLRC: curlrc } : {};
+    try { return await command(executable, args, { ...context, env: { ...env, ...curl, ...extraEnv }, stream }); }
     catch (e) { throw new Error(`${label}: ${e.message}`); }
   }
   async function run(executable, args, label, stream = false, extraEnv = {}) {
@@ -214,8 +236,10 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
   // entry in Homebrew's cache (the entry, never a symlink's target). Homebrew (6.0 on) installs a cached download that
   // matches the cask's checksum without asking its URL again; an older one would ask the redirect and could replace the
   // file. Returns the host of the mirror the file came from and the cask URL's origin (host and port, for the install to
-  // keep away from), or null when nothing was placed. Past the deadline it spawns nothing more and returns null.
-  async function caskFromMirrors(executable, name, deadline) {
+  // keep away from), or null when nothing was placed. Past the deadline it spawns nothing more and returns null. With
+  // replace false (a download that was too slow, not refused) whatever Homebrew holds there (a link too, dangling or not)
+  // stays: the mirrors are not searched, and the file found is linked in only where nothing has appeared meanwhile.
+  async function caskFromMirrors(executable, name, deadline, replace = true) {
     const say = (text) => console.log(printable(`ci-kit setup: cask ${name}: ${text}`));
     const spent = () => {
       if (Date.now() < deadline) return false;
@@ -251,6 +275,10 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
       return null;
     }
     const entry = join(parent, basename(cached));
+    if (!replace && await lstat(entry).catch(() => null)) {
+      say('Homebrew holds a file for it already, which stays; its mirrors are not tried');
+      return null;
+    }
     let downloads = 0;
     for (const mirror of metalink.urls.slice(0, MIRROR_ASKS)) {
       if (downloads === MIRROR_DOWNLOADS || spent()) break;
@@ -285,8 +313,16 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
         }, out);
         const got = hash.digest('hex');
         if (got !== sha256) { say(`${host} holds sha256 ${got}, not the cask's; not used`); continue; }
-        await rename(staged, entry);
-        staged = undefined;
+        if (replace) {
+          await rename(staged, entry);
+          staged = undefined;
+        } else {
+          try { await link(staged, entry); } catch (error) {
+            if (error.code !== 'EEXIST') throw error;
+            say('Homebrew holds a file for it now, which stays');
+            return null;
+          }
+        }
         return { host, origin };
       } catch (error) { say(`${host}: ${error.message}`); }
       finally {
@@ -451,45 +487,50 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
     }
   }
 
-  for (const [kind, names, flag] of [['brew', brew, '--formula'], ['cask', cask, '--cask']]) {
-    if (!names.length) continue;
-    const executable = bin('BREW', 'brew');
-    // Query installed metadata once per list. Querying the declared names instead would let one unknown name
-    // abort the whole info read, hiding installed aliases beside it. Unknown names here simply remain missing.
-    const output = await run(executable, ['info', '--json=v2', '--installed', flag], `${kind} presence query`);
-    const info = JSON.parse(output);
-    const present = new Set();
-    for (const entry of kind === 'brew' ? info.formulae : info.casks) {
-      if (!entry.installed?.length) continue;
-      const identities = kind === 'brew'
-        ? [entry.name, ...entry.aliases, ...entry.oldnames]
-        : [entry.token, ...entry.old_tokens];
-      present.add(kind === 'brew' ? entry.full_name : entry.full_token);
-      for (const name of identities) {
-        present.add(name);
-        if (entry.tap && !name.includes('/')) present.add(`${entry.tap}/${name}`);
-      }
+  // Setup's curl configuration for every Homebrew call (CURL_SPEED_LIMIT), removed when the installs end.
+  let curlDir;
+  try {
+    if (brew.length || cask.length) {
+      curlDir = await mkdtemp(join(env.RUNNER_TEMP || tmpdir(), 'ci-kit-curlrc-'));
+      // A curl configuration the runner already gives Homebrew (a path, or the legacy flag for ~/.curlrc) stays in force:
+      // Homebrew loads only the file HOMEBREW_CURLRC names.
+      const prior = env.HOMEBREW_CURLRC?.startsWith('/') ? env.HOMEBREW_CURLRC : env.HOMEBREW_CURLRC ? join(homedir(), '.curlrc') : null;
+      const kept = prior ? await readFile(prior, 'utf8').catch(() => '') : '';
+      curlrc = join(curlDir, 'curlrc');
+      await writeFile(curlrc, `${kept && !kept.endsWith('\n') ? `${kept}\n` : kept}speed-limit = ${speedLimit}\nspeed-time = ${CURL_SPEED_TIME_S}\nretry-max-time = ${CURL_SPEED_TIME_S}\n`);
     }
-    const missing = names.filter((name) => !present.has(name));
-    if (!missing.length) continue;
-    const label = `${kind} install ${missing.join(', ')}`;
-    const searched = new Set(); // a cask's mirrors are searched on its first refusal only
-    let searchEnds; // the install's one mirror-search budget starts at its first search
-    const pinned = new Map(); // a cask whose placed download the install must use -> its URL's origin
-    let curlDir;
-    try {
+    for (const [kind, names, flag] of [['brew', brew, '--formula'], ['cask', cask, '--cask']]) {
+      if (!names.length) continue;
+      const executable = homebrew;
+      // Query installed metadata once per list. Querying the declared names instead would let one unknown name
+      // abort the whole info read, hiding installed aliases beside it. Unknown names here simply remain missing.
+      const output = await run(executable, ['info', '--json=v2', '--installed', flag], `${kind} presence query`);
+      const info = JSON.parse(output);
+      const present = new Set();
+      for (const entry of kind === 'brew' ? info.formulae : info.casks) {
+        if (!entry.installed?.length) continue;
+        const identities = kind === 'brew'
+          ? [entry.name, ...entry.aliases, ...entry.oldnames]
+          : [entry.token, ...entry.old_tokens];
+        present.add(kind === 'brew' ? entry.full_name : entry.full_token);
+        for (const name of identities) {
+          present.add(name);
+          if (entry.tap && !name.includes('/')) present.add(`${entry.tap}/${name}`);
+        }
+      }
+      const missing = names.filter((name) => !present.has(name));
+      if (!missing.length) continue;
+      const label = `${kind} install ${missing.join(', ')}`;
+      const searched = new Set(); // a cask's mirrors are searched on its first refusal only
+      let searchEnds; // the install's one mirror-search budget starts at its first search
+      const pinned = new Map(); // a cask whose placed download the install must use -> its URL's origin
       for (let tries = 1; ; tries++) {
         let extraEnv = {};
         try {
           if (pinned.size) {
-            curlDir ??= await mkdtemp(join(tmpdir(), 'ci-kit-curlrc-'));
-            const curlrc = join(curlDir, 'curlrc');
-            // A curl configuration the runner already gives Homebrew (a path, or the legacy flag for ~/.curlrc) stays in
-            // force: Homebrew loads only the file HOMEBREW_CURLRC names.
-            const prior = env.HOMEBREW_CURLRC?.startsWith('/') ? env.HOMEBREW_CURLRC : env.HOMEBREW_CURLRC ? join(homedir(), '.curlrc') : null;
-            const kept = prior ? await readFile(prior, 'utf8').catch(() => '') : '';
-            await writeFile(curlrc, (kept && !kept.endsWith('\n') ? `${kept}\n` : kept) + unique([...pinned.values()]).map((origin) => `connect-to = "${origin}:127.0.0.1:9"\n`).join(''));
-            extraEnv = { HOMEBREW_CURLRC: curlrc };
+            const pinnedrc = join(curlDir, 'curlrc-pinned');
+            await writeFile(pinnedrc, await readFile(curlrc, 'utf8') + unique([...pinned.values()]).map((origin) => `connect-to = "${origin}:127.0.0.1:9"\n`).join(''));
+            extraEnv = { HOMEBREW_CURLRC: pinnedrc };
             console.log(`ci-kit setup: this install keeps away from ${unique([...pinned.values()]).join(', ')}, so Homebrew uses the download placed in its cache`);
           }
           await run(executable, ['install', ...(kind === 'cask' ? ['--cask'] : []), ...missing], label, true, extraEnv);
@@ -505,55 +546,68 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
           // looked for the placed file under another name) is asked again with every host reachable.
           if (extraEnv.HOMEBREW_CURLRC) {
             pinned.clear();
-            if (tries >= CASK_CHECKSUM_TRIES) throw e;
-            annotation('warning', `ci-kit setup: the install that kept away from the refused cask's host failed (try ${tries} of ${CASK_CHECKSUM_TRIES}); it is asked again with every host reachable`);
+            if (tries >= CASK_TRIES) throw e;
+            annotation('warning', `ci-kit setup: the install that kept away from the refused cask's host failed (try ${tries} of ${CASK_TRIES}); it is asked again with every host reachable`);
             continue;
           }
           // Homebrew names the refused cask by its bare token. It is evicted under the declared name (which may carry a
           // tap) when exactly one missing cask has that token; anything else is not ours to guess, and the failure stands.
           // Two forms: the download's own check, and the install's ("<token>: SHA-256 mismatch", as an annotation in Actions).
+          // A download curl gave up on as too slow is asked again the same way, but nothing of it is evicted: what Homebrew
+          // holds of it is its own (a partial download it resumes).
           const tokens = kind === 'cask' ? unique([...said.matchAll(/Cask ([a-z0-9][\w@+.-]*) \([^)]*\) reports different checksum|(?<![\w@+.-])([a-z0-9][\w@+.-]*): SHA-256 mismatch/g)].map((match) => match[1] ?? match[2])) : [];
-          const refused = tokens.map((token) => missing.filter((name) => name.split('/').at(-1) === token));
-          if (!tokens.length || refused.some((names) => names.length !== 1) || tries >= CASK_CHECKSUM_TRIES) throw e;
-          const evicted = [];
+          const slow = kind === 'cask' ? unique([...said.matchAll(TOO_SLOW)].map((match) => match[1])).filter((token) => !tokens.includes(token)) : [];
+          const named = (token) => missing.filter((name) => name.split('/').at(-1) === token);
+          const refused = [...tokens, ...slow].map(named);
+          const tooSlow = `slower than ${speedLimit} bytes/s for ${CURL_SPEED_TIME_S} s`;
+          if (!refused.length || refused.some((names) => names.length !== 1)) throw e;
+          if (tries >= CASK_TRIES) {
+            if (!slow.length) throw e;
+            throw new Error(`the download of cask ${slow.map((token) => named(token)[0]).join(', ')} was ${tooSlow} (try ${tries} of ${CASK_TRIES}, the last). ${e.message}`);
+          }
+          const evicted = [], again = [];
           for (const [name] of refused) {
+            const checksum = tokens.includes(name.split('/').at(-1));
+            const refusal = checksum ? 'failed its checksum' : `was ${tooSlow}`;
             if (!searched.has(name)) {
               searched.add(name);
               searchEnds ??= Date.now() + Number(env.CI_KIT_SETUP_MIRROR_BUDGET_S || MIRROR_BUDGET_S) * 1000;
-              const found = await caskFromMirrors(executable, name, searchEnds)
+              const found = await caskFromMirrors(executable, name, searchEnds, checksum)
                 .catch((error) => console.log(printable(`ci-kit setup: cask ${name}: its mirrors could not be searched: ${error.message}`)));
               const host = found?.host;
               if (found) {
                 pinned.set(name, found.origin);
-                annotation('warning', `ci-kit setup: the download of cask ${name} failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); mirror ${host}, listed in its Metalink, holds the file the cask names, which is placed in Homebrew's cache for the install to verify again`);
+                annotation('warning', `ci-kit setup: the download of cask ${name} ${refusal} (try ${tries} of ${CASK_TRIES}); mirror ${host}, listed in its Metalink, holds the file the cask names, which is placed in Homebrew's cache for the install to verify again`);
                 continue;
               }
             }
+            if (!checksum) { again.push(name); continue; }
             try { await evictCaskDownload(executable, name); }
             catch (cleanup) { throw new Error(`${e.message}\nThe refused download could not be removed for another try: ${cleanup.message}`); }
             pinned.delete(name); // evicted: the next install must reach its URL again
             evicted.push(name);
           }
-          if (evicted.length) annotation('warning', `ci-kit setup: the download of cask ${evicted.join(', ')} failed its checksum (try ${tries} of ${CASK_CHECKSUM_TRIES}); it is removed from Homebrew's cache and the install asked again`);
+          if (evicted.length) annotation('warning', `ci-kit setup: the download of cask ${evicted.join(', ')} failed its checksum (try ${tries} of ${CASK_TRIES}); it is removed from Homebrew's cache and the install asked again`);
+          if (again.length) annotation('warning', `ci-kit setup: the download of cask ${again.join(', ')} was ${tooSlow} (try ${tries} of ${CASK_TRIES}); the install is asked again`);
         }
       }
-    } finally { if (curlDir) await rm(curlDir, { recursive: true, force: true }); }
-    installed.push(...missing.map((name) => `${kind}:${name}`));
-    if (kind === 'cask') {
-      // brew list <casks> prints artifact paths (possibly Caskroom symlinks), followed by their size in parentheses.
-      // Resolve them before inspection and reporting; do not strip quarantine: first-run approval belongs to a human.
-      const artifacts = await run(executable, ['list', '--cask', ...missing], `cask artifacts for ${missing.join(', ')}`);
-      const apps = unique(lines(artifacts).map((line) => /^(\/.*\.app)(?: \(|$)/.exec(line)?.[1]).filter(Boolean));
-      for (const artifact of apps) {
-        const app = await realpath(artifact);
-        const result = await command(bin('XATTR', 'xattr'), ['-p', 'com.apple.quarantine', app], context);
-        if (result.code === 0) {
-          quarantined.push(app);
-          annotation('warning', `ci-kit setup: ${app} is quarantined; it needs first-run approval on this machine before tests can launch it`);
+      installed.push(...missing.map((name) => `${kind}:${name}`));
+      if (kind === 'cask') {
+        // brew list <casks> prints artifact paths (possibly Caskroom symlinks), followed by their size in parentheses.
+        // Resolve them before inspection and reporting; do not strip quarantine: first-run approval belongs to a human.
+        const artifacts = await run(executable, ['list', '--cask', ...missing], `cask artifacts for ${missing.join(', ')}`);
+        const apps = unique(lines(artifacts).map((line) => /^(\/.*\.app)(?: \(|$)/.exec(line)?.[1]).filter(Boolean));
+        for (const artifact of apps) {
+          const app = await realpath(artifact);
+          const result = await command(bin('XATTR', 'xattr'), ['-p', 'com.apple.quarantine', app], context);
+          if (result.code === 0) {
+            quarantined.push(app);
+            annotation('warning', `ci-kit setup: ${app} is quarantined; it needs first-run approval on this machine before tests can launch it`);
+          }
         }
       }
     }
-  }
+  } finally { if (curlDir) await rm(curlDir, { recursive: true, force: true }); }
 
   if (setup.script) await run('bash', [resolve(root, setup.script)], `setup.script ${setup.script}`, true);
   const seconds = ((performance.now() - start) / 1000).toFixed(1);
