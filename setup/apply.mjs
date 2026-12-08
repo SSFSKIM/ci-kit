@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
-import { mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
@@ -52,9 +52,9 @@ const CASK_TRIES = 3;
 // slowest that finished, while one download crawled at 140 KB/s for 36 minutes and held its job to its 45-minute limit
 // before any test ran: 500 KB/s is over three times from either. Homebrew asks curl to retry three times
 // (HOMEBREW_CURL_RETRIES), and curl counts a too-slow transfer among what it retries; retry-max-time at the same 60 s
-// keeps those retries for errors that come sooner. Homebrew's download queue then tries twice, resuming: a crawl costs a
-// try about two minutes. A transfer just above the limit is not cut, and takes at most its size over the limit (ten
-// minutes for 300 MB). No max-time: one long enough for a large cask at the slowest healthy rate would not save a job.
+// keeps those retries for errors that come sooner. Homebrew's download queue asks again only a download that raised
+// DownloadError, which a cask's does not (Cask::Download#fetch reraises it as CaskError): a crawl costs a try about a
+// minute. A transfer just above the limit is not cut, and takes at most its size over the limit (ten minutes for 300 MB). No max-time: one long enough for a large cask at the slowest healthy rate would not save a job.
 // CI_KIT_SETUP_CURL_SPEED_LIMIT sets another limit.
 const CURL_SPEED_LIMIT = 500_000, CURL_SPEED_TIME_S = 60;
 // The mirror search asks at most this many mirrors, in the Metalink's order, and downloads at most two of them (a dmg
@@ -67,9 +67,10 @@ const METALINK_MAX_SIZE = 8 * 2 ** 30;
 const unique = (list) => [...new Set(list)];
 const missingIsNone = (error) => { if (error.code === 'ENOENT') return null; throw error; };
 const lines = (text) => text.split(/\r?\n/).filter(Boolean);
-// Homebrew's report of a cask download curl gave up on below setup's speed limit (exit 28, "Operation too slow"), in an
-// Actions annotation (%0A for its line breaks) or plain: the resource, its URL, curl's own line.
-const TOO_SLOW = /Failed to download resource "([a-z0-9][\w@+.-]*) \([^"]*\)"(?:%0A|\n)Download failed: \S*?(?:%0A|\n)curl: \(28\) Operation too slow/g;
+// Homebrew's report of a cask download curl gave up on below setup's speed limit (exit 28, "Operation too slow"):
+// Cask::Download#fetch's message, then the URL and curl's own lines (a retry's warnings can come first), in an Actions
+// annotation (%0A for its line breaks) or plain, up to the next cask's report.
+const TOO_SLOW = /Download failed on Cask '([a-z0-9][\w@+.-]*)' with message: (?:(?!Download failed on Cask )[\s\S])*?curl: \(28\) Operation too slow/g;
 const escapeMessage = (text) => text.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
 const annotation = (kind, message) => console.log(`::${kind}::${escapeMessage(message)}`);
 // A log line carrying a server's text: no control character survives to start a new line, and neither form of a
@@ -236,7 +237,8 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
   // matches the cask's checksum without asking its URL again; an older one would ask the redirect and could replace the
   // file. Returns the host of the mirror the file came from and the cask URL's origin (host and port, for the install to
   // keep away from), or null when nothing was placed. Past the deadline it spawns nothing more and returns null. With
-  // replace false (a download that was too slow, not refused) a file Homebrew already holds there stays, unsearched.
+  // replace false (a download that was too slow, not refused) whatever Homebrew holds there (a link too, dangling or not)
+  // stays: the mirrors are not searched, and the file found is linked in only where nothing has appeared meanwhile.
   async function caskFromMirrors(executable, name, deadline, replace = true) {
     const say = (text) => console.log(printable(`ci-kit setup: cask ${name}: ${text}`));
     const spent = () => {
@@ -273,7 +275,7 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
       return null;
     }
     const entry = join(parent, basename(cached));
-    if (!replace && await stat(entry).catch(() => null)) {
+    if (!replace && await lstat(entry).catch(() => null)) {
       say('Homebrew holds a file for it already, which stays; its mirrors are not tried');
       return null;
     }
@@ -311,8 +313,16 @@ export async function applySetup({ root = process.env.GITHUB_WORKSPACE || proces
         }, out);
         const got = hash.digest('hex');
         if (got !== sha256) { say(`${host} holds sha256 ${got}, not the cask's; not used`); continue; }
-        await rename(staged, entry);
-        staged = undefined;
+        if (replace) {
+          await rename(staged, entry);
+          staged = undefined;
+        } else {
+          try { await link(staged, entry); } catch (error) {
+            if (error.code !== 'EEXIST') throw error;
+            say('Homebrew holds a file for it now, which stays');
+            return null;
+          }
+        }
         return { host, origin };
       } catch (error) { say(`${host}: ${error.message}`); }
       finally {

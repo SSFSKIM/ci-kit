@@ -282,10 +282,11 @@ for (const message of ['sudo: a terminal is required to read the password', 'Pas
 }
 
 const CHECKSUM = 'Error: Cask app (1.0) reports different checksum: 00aa\napp: Download failed for app.';
-// Setup's curl configuration, as every Homebrew call reads it, and a download curl gave up on as too slow, as Homebrew
-// reports it in Actions.
+// Setup's curl configuration, as every Homebrew call reads it, and a cask download curl gave up on as too slow, as
+// Homebrew reports it in Actions (Cask::Download#fetch's message), and plain after a retried transient error.
 const SPEED = 'speed-limit = 500000\nspeed-time = 60\nretry-max-time = 60\n';
-const SLOW = '::error::Failed to download resource "app (1.0)"%0ADownload failed: https://dl.example/app.dmg%0Acurl: (28) Operation too slow. Less than 500000 bytes/sec transferred the last 60 seconds\n::error::app: Download failed for app.';
+const SLOW = '::error::Download failed on Cask \'app\' with message: Download failed: https://dl.example/app.dmg%0Acurl: (28) Operation too slow. Less than 500000 bytes/sec transferred the last 60 seconds\n::error::app: Download failed for app.';
+const SLOW_PLAIN = 'Error: Download failed on Cask \'app\' with message: Download failed: https://dl.example/app.dmg\nWarning: Problem : HTTP error. Will retry in 1 second. 3 retries left.\ncurl: (28) Operation too slow. Less than 500000 bytes/sec transferred the last 60 seconds\nError: app: Download failed for app.';
 const installs = (f) => f.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').length;
 const state = (f, value) => writeFileSync(join(f.root, 'state.json'), JSON.stringify(value));
 test('a cask download that fails its checksum is removed from the cache and asked again, and a later success passes', (t) => {
@@ -538,6 +539,15 @@ test('a cask download curl gave up on as too slow is asked again, nothing of it 
   assert.equal(readFileSync(`${entry}.incomplete`, 'utf8'), 'half a dmg', 'Homebrew resumes its own partial download');
   assert.equal(f.calls().some((c) => c.args[0] === '--cache'), false);
   assert.match(r.stdout, /::warning::ci-kit setup: the download of cask app was slower than 500000 bytes\/s for 60 s \(try 1 of 3\); the install is asked again/);
+  const plain = fixture(t, { cask: ['app'] }, { brewErrors: [SLOW_PLAIN] });
+  const p = plain.run({ platform: 'darwin' });
+  successful(p);
+  assert.equal(installs(plain), 2);
+  assert.match(p.stdout, /the download of cask app was slower than 500000 bytes\/s for 60 s \(try 1 of 3\); the install is asked again/);
+  // A report of another kind is not one: an error with curl's line under no cask's report fails the step as before.
+  const other = fixture(t, { cask: ['app'] }, { brewErrors: ['Error: app: Download failed for app.\ncurl: (28) Operation too slow.'] });
+  assert.equal(other.run({ platform: 'darwin' }).status, 1);
+  assert.equal(installs(other), 1);
 });
 
 test('a cask download too slow on every try fails the step, naming the cask, the try and the limit', (t) => {
@@ -586,6 +596,7 @@ test('a too-slow download\'s first refusal takes the file the cask names from it
   const placed = slowCask();
   successful(placed.r);
   assert.equal(readFileSync(placed.entry, 'utf8'), NAMED);
+  assert.deepEqual(readdirSync(dirname(placed.entry)).sort(), ['abc--app.dmg', 'abc--app.dmg.incomplete'], 'no staging file is left');
   assert.match(placed.r.stdout, /::warning::ci-kit setup: the download of cask app was slower than 500000 bytes\/s for 60 s \(try 1 of 3\); mirror 127\.0\.0\.1, listed in its Metalink, holds the file the cask names/);
   assert.match(placed.calls().filter((c) => c.name === 'brew' && c.args[0] === 'install').at(-1).curlrc, /^speed-limit = 500000\n.*connect-to = /s);
   const held = slowCask('cached before this try');
@@ -593,7 +604,16 @@ test('a too-slow download\'s first refusal takes the file the cask names from it
   assert.equal(readFileSync(held.entry, 'utf8'), 'cached before this try');
   assert.match(held.r.stdout, /cask app: Homebrew holds a file for it already, which stays; its mirrors are not tried/);
   assert.match(held.r.stdout, /::warning::ci-kit setup: the download of cask app was slower than 500000 bytes\/s for 60 s \(try 1 of 3\); the install is asked again/);
-  assert.deepEqual(server.requests(), ['GET /app.dmg.meta4', 'HEAD /good/app.dmg', 'GET /good/app.dmg', 'GET /app.dmg.meta4']);
+  const linked = fixture(t, { cask: ['app'] });
+  const linkDir = join(linked.root, 'cache/downloads'), linkEntry = join(linkDir, 'abc--app.dmg');
+  mkdirSync(linkDir, { recursive: true });
+  symlinkSync(join(linked.root, 'gone.dmg'), linkEntry);
+  state(linked, { brewErrors: [SLOW], cacheRoot: join(linked.root, 'cache'), cache: { app: linkEntry }, info: { app: { token: 'app', url: `${server.url}/app.dmg`, sha256: sha(NAMED) } } });
+  const lr = linked.run({ platform: 'darwin' });
+  successful(lr);
+  assert.equal(lstatSync(linkEntry).isSymbolicLink(), true, 'a dangling link Homebrew holds stays');
+  assert.deepEqual(readdirSync(linkDir), ['abc--app.dmg'], 'no staging file is left');
+  assert.deepEqual(server.requests(), ['GET /app.dmg.meta4', 'HEAD /good/app.dmg', 'GET /good/app.dmg', 'GET /app.dmg.meta4', 'GET /app.dmg.meta4']);
 });
 
 test('a package-manager query failure is not mistaken for an empty image', (t) => {
