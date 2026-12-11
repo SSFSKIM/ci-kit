@@ -142,7 +142,7 @@ function answer() {
   }
   if (call.startsWith('secrets describe')) return 0;
   if (call.startsWith('secrets get-iam-policy')) {
-    console.log('serviceAccount:ci-kit-webhook@ssfskim-ci-kit.iam.gserviceaccount.com');
+    console.log('serviceAccount:ci-kit-webhook@ssfskim-ci-pool.iam.gserviceaccount.com');
     return 0;
   }
   if (words[0] === 'pubsub') return 0;

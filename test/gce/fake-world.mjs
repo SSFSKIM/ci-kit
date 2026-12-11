@@ -8,7 +8,7 @@
 // running, as a wait that outlived its deadline does; sim.completeInsert() finishes it later.
 import { GceError } from '../../lib/gce.mjs';
 
-const ZONE_URL = (zone) => `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-kit/zones/${zone}`;
+const ZONE_URL = (zone) => `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-pool/zones/${zone}`;
 const httpError = (status, message = `HTTP ${status}`) => Object.assign(new Error(message), { status });
 
 // zones: the zones an aggregated listing returns a scope for (every zone of the project, as the real one does).
@@ -24,7 +24,7 @@ export function world({ start, repos = { 'SSFSKIM/ci-kit-sandbox': { private: tr
     instances: [], disks: [], ops: [], preempted: [],
     images: images ?? [{
       name: 'ci-kit-runner-ready', family: 'ci-kit-runner', status: 'READY', creationTimestamp: '2026-10-16T11:18:31Z',
-      labels: { 'ci-kit': 'gce-image', 'ci-kit-ready': 'true' }, selfLink: 'https://www.googleapis.com/compute/v1/projects/ssfskim-ci-kit/global/images/ci-kit-runner-ready',
+      labels: { 'ci-kit': 'gce-image', 'ci-kit-ready': 'true' }, selfLink: 'https://www.googleapis.com/compute/v1/projects/ssfskim-ci-pool/global/images/ci-kit-runner-ready',
     }],
     foreign: [{ name: 'devbox', status: 'RUNNING', zone: ZONE_URL('us-central1-a'), labels: {}, creationTimestamp: '2026-09-01T00:00:00Z', machineType: 'x/e2-small' }],
     insertErrors: [], // [{match: (zone, body) => bool, error: () => Error, accepted?: true}] consumed in order

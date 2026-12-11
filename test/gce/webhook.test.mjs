@@ -135,7 +135,7 @@ test('an unreadable secret answers 503 and a failed publish 502, and both are lo
 test('the publisher posts the request as one Pub/Sub message, base64 JSON, with the service account token', async () => {
   const calls = [];
   const publish = createPublisher({
-    topic: 'projects/ssfskim-ci-kit/topics/ci-kit-tick-requests',
+    topic: 'projects/ssfskim-ci-pool/topics/ci-kit-tick-requests',
     token: async () => 'tok',
     fetchImpl: async (url, init) => {
       calls.push({ url, init });
@@ -143,7 +143,7 @@ test('the publisher posts the request as one Pub/Sub message, base64 JSON, with 
     },
   });
   await publish({ repo: 'SSFSKIM/MAWS', job: 1 });
-  assert.equal(calls[0].url, 'https://pubsub.googleapis.com/v1/projects/ssfskim-ci-kit/topics/ci-kit-tick-requests:publish');
+  assert.equal(calls[0].url, 'https://pubsub.googleapis.com/v1/projects/ssfskim-ci-pool/topics/ci-kit-tick-requests:publish');
   assert.equal(calls[0].init.method, 'POST');
   assert.equal(calls[0].init.headers.authorization, 'Bearer tok');
   const { messages } = JSON.parse(calls[0].init.body);

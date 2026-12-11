@@ -131,10 +131,10 @@ test('the builder has no service account, carries only a token in its metadata, 
 });
 
 test('the smoke VM boots the new image like a job VM, with no JIT config and the vCPUs it must see', () => {
-  const body = smokeInstance({ name: 's', zone: 'us-central1-b', machine: 'e2-highcpu-2', runId: RUN, image: 'projects/ssfskim-ci-kit/global/images/i', diskGb: 50, placement: CENTRAL });
+  const body = smokeInstance({ name: 's', zone: 'us-central1-b', machine: 'e2-highcpu-2', runId: RUN, image: 'projects/ssfskim-ci-pool/global/images/i', diskGb: 50, placement: CENTRAL });
   assert.deepEqual(body.serviceAccounts, []);
   assert.equal(body.labels['ci-kit-role'], 'smoke');
-  assert.equal(body.disks[0].initializeParams.sourceImage, 'projects/ssfskim-ci-kit/global/images/i');
+  assert.equal(body.disks[0].initializeParams.sourceImage, 'projects/ssfskim-ci-pool/global/images/i');
   assert.equal(body.disks[0].initializeParams.diskSizeGb, '50');
   const meta = Object.fromEntries(body.metadata.items.map((i) => [i.key, i.value]));
   assert.deepEqual(meta, { 'enable-guest-attributes': 'TRUE', 'ci-kit-smoke': '2' });
@@ -147,7 +147,7 @@ test('the smoke VM boots the new image like a job VM, with no JIT config and the
 });
 
 test('the check VM boots the new image as a job VM: its JIT config in ci-kit-jit, and the bake\'s labels, never a pool VM\'s', () => {
-  const body = checkInstance({ name: 'c', zone: 'us-central1-a', machine: 'e2-highcpu-2', runId: RUN, image: 'projects/ssfskim-ci-kit/global/images/i', diskGb: 50, placement: CENTRAL, jit: 'eyJj' });
+  const body = checkInstance({ name: 'c', zone: 'us-central1-a', machine: 'e2-highcpu-2', runId: RUN, image: 'projects/ssfskim-ci-pool/global/images/i', diskGb: 50, placement: CENTRAL, jit: 'eyJj' });
   assert.deepEqual(body.serviceAccounts, []);
   assert.deepEqual(body.labels, { 'ci-kit': 'gce-builder', 'ci-kit-run': RUN, 'ci-kit-role': 'check' });
   assert.deepEqual(body.disks[0].initializeParams.labels, body.labels);
@@ -489,7 +489,7 @@ test('the real job runs on a VM booted from the candidate through its JIT runner
     'unregister 900', // the JIT runner already left with its job (404); the run completed, so nothing is cancelled
   ]);
   const vm = gce.inserted.find((b) => b.name === CHECK_VM);
-  assert.equal(vm.disks[0].initializeParams.sourceImage, `projects/ssfskim-ci-kit/global/images/${result.image}`);
+  assert.equal(vm.disks[0].initializeParams.sourceImage, `projects/ssfskim-ci-pool/global/images/${result.image}`);
   assert.equal(vm.metadata.items.find((i) => i.key === 'ci-kit-jit').value, `jit-for-${RUNNER}`);
   assert.ok(gce.calls.indexOf(`insert ${CHECK_VM} e2-highcpu-2@us-central1-a`) < gce.calls.findIndex((c) => c.startsWith('label image')));
   assert.deepEqual(ready(gce), [result.image]);

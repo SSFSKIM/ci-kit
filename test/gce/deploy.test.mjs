@@ -57,9 +57,9 @@ test('bake-check deploys an additive job with the bake timeout, its invoker and 
   const run = deploy('bake-check', ordinary.state);
   assert.equal(run.status, 0, run.stderr);
   const [job] = verb(run.calls, 'run', 'jobs', 'deploy', 'ci-kit-bake-check');
-  assert.ok(job.includes('--update-env-vars=CI_KIT_PROJECT=ssfskim-ci-kit,CI_KIT_BAKE_IF_STALE=1'));
+  assert.ok(job.includes('--update-env-vars=CI_KIT_PROJECT=ssfskim-ci-pool,CI_KIT_BAKE_IF_STALE=1'));
   assert.ok(job.includes('--args=node,gce/bake/bake.mjs'));
-  assert.ok(job.includes('--service-account=ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com'));
+  assert.ok(job.includes('--service-account=ci-kit-launcher@ssfskim-ci-pool.iam.gserviceaccount.com'));
   for (const flag of ['--task-timeout=', '--tasks=', '--max-retries=']) {
     assert.equal(job.find(a => a.startsWith(flag)), ordinary.state.jobs['ci-kit-bake'].find(a => a.startsWith(flag)));
   }
@@ -70,7 +70,7 @@ test('bake-check deploys an additive job with the bake timeout, its invoker and 
     ['ci-kit-bake-check', '--role=roles/run.invoker'],
     ['ci-kit-bake-check', '--role=roles/run.viewer'],
   ]);
-  assert.ok(grants.every(c => c.includes('--member=serviceAccount:ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com')));
+  assert.ok(grants.every(c => c.includes('--member=serviceAccount:ci-kit-launcher@ssfskim-ci-pool.iam.gserviceaccount.com')));
   assert.deepEqual(run.calls.filter(c => c[0] === 'scheduler'), []);
 });
 
@@ -91,7 +91,7 @@ test('a gce.json whose placements are not a list stops the bake deploy before an
     try {
       for (const d of ['gce', 'pool/config', 'bin']) mkdirSync(join(root, d), { recursive: true });
       copyFileSync(SCRIPT, join(root, 'gce/deploy.sh'));
-      writeFileSync(join(root, 'pool/config/gce.json'), `{"project": "ssfskim-ci-kit", "placements": ${placements}}`);
+      writeFileSync(join(root, 'pool/config/gce.json'), `{"project": "ssfskim-ci-pool", "placements": ${placements}}`);
       writeFileSync(join(root, 'bin/gcloud'), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n', { mode: 0o755 });
       writeFileSync(join(root, 'bin/git'), `#!/bin/sh\necho ${'0'.repeat(40)}\n`, { mode: 0o755 }); // the root is no checkout
       writeFileSync(join(root, 'calls'), '');
@@ -113,14 +113,14 @@ test('bake-schedule creates or updates both schedules without changing the weekl
     assert.equal(calls.length, 2);
     const weekly = run.state.schedules['ci-kit-bake-weekly'];
     assert.ok(weekly.includes('--schedule=0 18 * * 0'));
-    assert.ok(weekly.includes('--uri=https://run.googleapis.com/v2/projects/ssfskim-ci-kit/locations/us-central1/jobs/ci-kit-bake:run'));
+    assert.ok(weekly.includes('--uri=https://run.googleapis.com/v2/projects/ssfskim-ci-pool/locations/us-central1/jobs/ci-kit-bake:run'));
     const hourly = run.state.schedules['ci-kit-bake-check-hourly'];
     assert.ok(hourly.includes('--schedule=23 * * * *'));
-    assert.ok(hourly.includes('--uri=https://run.googleapis.com/v2/projects/ssfskim-ci-kit/locations/us-central1/jobs/ci-kit-bake-check:run'));
+    assert.ok(hourly.includes('--uri=https://run.googleapis.com/v2/projects/ssfskim-ci-pool/locations/us-central1/jobs/ci-kit-bake-check:run'));
     for (const schedule of [weekly, hourly]) {
       assert.ok(schedule.includes('--time-zone=Etc/UTC'));
       assert.ok(schedule.includes('--http-method=POST'));
-      assert.ok(schedule.includes('--oauth-service-account-email=ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com'));
+      assert.ok(schedule.includes('--oauth-service-account-email=ci-kit-launcher@ssfskim-ci-pool.iam.gserviceaccount.com'));
     }
   }
 });
@@ -140,7 +140,7 @@ test('launcher-schedule creates or updates the minute tick and the 15-minute gua
     for (const schedule of [tick, guard]) {
       assert.ok(schedule.includes('--time-zone=Etc/UTC'));
       assert.ok(schedule.includes('--http-method=POST'));
-      assert.ok(schedule.includes('--oidc-service-account-email=ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com'));
+      assert.ok(schedule.includes('--oidc-service-account-email=ci-kit-launcher@ssfskim-ci-pool.iam.gserviceaccount.com'));
       assert.ok(schedule.includes('--oidc-token-audience=https://ci-kit-launcher.run.app'));
     }
     // A cold /guard's bounded path is 140 s; a retry could dispatch again after a 500 that followed an accepted dispatch.
@@ -334,8 +334,8 @@ const SHIPPED_PROJECT = JSON.parse(readFileSync(new URL('../../pool/config/gce.j
 // The NAME=VALUE list of a call's --set-env-vars (or --update-env-vars: `how` 'update').
 const envOf = (call, how = 'set') => call.find((a) => a.startsWith(`--${how}-env-vars=`))?.slice(`--${how}-env-vars=`.length).split(',');
 for (const [label, env, project, other] of [
-  ['gce.json\'s', {}, SHIPPED_PROJECT, 'ssfskim-ci-pool'],
-  ['CI_KIT_PROJECT, over gce.json\'s,', { CI_KIT_PROJECT: 'ssfskim-ci-pool' }, 'ssfskim-ci-pool', SHIPPED_PROJECT],
+  ['gce.json\'s', {}, SHIPPED_PROJECT, 'ssfskim-ci-kit'],
+  ['CI_KIT_PROJECT, over gce.json\'s,', { CI_KIT_PROJECT: 'ssfskim-ci-kit' }, 'ssfskim-ci-kit', SHIPPED_PROJECT],
 ]) {
   test(`every part works in ${label} project, and the launcher and both bake jobs get it as CI_KIT_PROJECT (added to the bake jobs' env)`, () => {
     const run = deploy([], {}, env);
@@ -373,7 +373,7 @@ test('without CI_KIT_PROJECT the project is read from the checkout\'s gce.json; 
     const file = run({ project: 'from-the-checkout' });
     assert.equal(file.status, 0, file.stderr);
     assert.match(file.calls, /--project=from-the-checkout .*projects\/from-the-checkout\/locations/s);
-    assert.doesNotMatch(file.calls, /ssfskim-ci-kit/);
+    assert.doesNotMatch(file.calls, /ssfskim-ci-pool/);
     for (const [gce, extra] of [[{}, {}], [{ project: 'ok-project' }, { CI_KIT_PROJECT: 'two,vars' }], [{ project: 'Not A Project' }, {}]]) {
       const bad = run(gce, extra);
       assert.equal(bad.status, 1, JSON.stringify([gce, extra]));

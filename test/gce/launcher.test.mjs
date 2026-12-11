@@ -483,9 +483,9 @@ test('the bake\'s real job is not the launcher\'s: its job, its runner and its c
   const job = w.sim.queue(SBX, [name], { name: 'bake-check / candidate' });
   w.gh.runners.set(SBX, [{ id: 77, name, status: 'offline', busy: false, labels: [{ name }] }]);
   w.g.instances.push({
-    name: 'ci-kit-gce-builder-20261016-115500-k3x9-check', status: 'RUNNING', zone: 'https://www.googleapis.com/compute/v1/projects/ssfskim-ci-kit/zones/us-central1-a',
+    name: 'ci-kit-gce-builder-20261016-115500-k3x9-check', status: 'RUNNING', zone: 'https://www.googleapis.com/compute/v1/projects/ssfskim-ci-pool/zones/us-central1-a',
     labels: { 'ci-kit': 'gce-builder', 'ci-kit-run': '20261016-115500-k3x9', 'ci-kit-role': 'check' }, creationTimestamp: new Date(T0 - MIN).toISOString(),
-    machineType: 'https://www.googleapis.com/compute/v1/projects/ssfskim-ci-kit/zones/us-central1-a/machineTypes/e2-highcpu-2',
+    machineType: 'https://www.googleapis.com/compute/v1/projects/ssfskim-ci-pool/zones/us-central1-a/machineTypes/e2-highcpu-2',
   });
   for (let i = 0; i < 12; i += 1) {
     if (i === 6) w.sim.take(SBX, name, job);

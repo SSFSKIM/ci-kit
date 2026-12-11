@@ -4,7 +4,7 @@
 // sticks. FOREIGN holds resources the kit must never delete or label, some carrying the kit's names.
 import { GceError } from '../../lib/gce.mjs';
 
-const ZONE_URL = (zone) => `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-kit/zones/${zone}`;
+const ZONE_URL = (zone) => `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-pool/zones/${zone}`;
 
 // As GET instances/{name} returns it (recorded 2026-10-16, fields the kit reads).
 export const instanceShape = ({ name, zone = 'us-central1-a', status = 'RUNNING', labels = {}, created = '2026-10-16T02:50:00.000-07:00' }) => ({
@@ -30,7 +30,7 @@ export const imageShape = ({ name, family = 'ci-kit-runner', labels, created, st
   labels,
   labelFingerprint: 'fp=',
   diskSizeGb: '30',
-  selfLink: `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-kit/global/images/${name}`,
+  selfLink: `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-pool/global/images/${name}`,
 });
 
 export const FOREIGN = {

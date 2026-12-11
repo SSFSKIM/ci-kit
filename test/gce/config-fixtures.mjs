@@ -6,7 +6,7 @@ import { parseGceConfig } from '../../gce/launcher/config.mjs';
 // The shipped file's keys other than its placements.
 export const COMMON = {
   repos: [{ repo: 'SSFSKIM/ci-kit-sandbox' }, { repo: 'SSFSKIM/MAWS' }, { repo: 'SSFSKIM/manim-master' }],
-  project: 'ssfskim-ci-kit', network: 'ci-kit', disk_gb: 50, max_run_minutes: 120, max_vcpus: 192,
+  project: 'ssfskim-ci-pool', network: 'ci-kit', disk_gb: 50, max_run_minutes: 120, max_vcpus: 192,
   image_family: 'ci-kit-runner', idle_runner_minutes: 10, egress: 'external', ledger: { repo: 'SSFSKIM/ci-kit-sandbox', issue_title: 'pool ledger' },
 };
 export const WEST = {

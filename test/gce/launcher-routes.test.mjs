@@ -56,7 +56,7 @@ const watch = (p) => {
 
 const envelope = (message) => ({
   message: { data: Buffer.from(JSON.stringify(message)).toString('base64'), messageId: '1', publishTime: '2026-10-21T20:00:00.000Z' },
-  subscription: 'projects/ssfskim-ci-kit/subscriptions/ci-kit-tick-requests-launcher',
+  subscription: 'projects/ssfskim-ci-pool/subscriptions/ci-kit-tick-requests-launcher',
 });
 
 for (const delayMs of [0, 100]) {
