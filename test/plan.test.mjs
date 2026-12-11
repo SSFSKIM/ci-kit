@@ -99,7 +99,7 @@ test('a dispatch with no gates input runs every dispatch gate', () => {
 test('an empty selection is a success with a note', () => {
   const r = plan({ CI_KIT_EVENT: 'pr', CI_KIT_BASE: head });
   assert.equal(r.code, 0, r.err);
-  assert.deepEqual(r.json, { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: false, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(r.json, { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: false, apt_cache: '', apt_warm: [], apt_warm_images: [] });
 });
 
 test('an unknown trailer gate is a config error: exit 2, ci-kit: on stderr', () => {
@@ -134,6 +134,22 @@ test('CI_KIT_POOL_FALLBACK=hosted plans the pool gate on the hosted runner and n
   assert.equal(r.json.gates[0].timeout, 60);
   // Empty is unset: a repository variable deleted, or never set, reads as empty.
   assert.equal(plan({ CI_KIT_EVENT: 'ci-ref', CI_KIT_CONFIG: 'pool-config/ci-kit.yml', CI_KIT_PRIVATE: 'true', CI_KIT_POOL_FALLBACK: '' }).json.pool, true);
+});
+
+// The default branch's run under the switch warms the package cache where the moved gates read it, ubuntu-24.04: on
+// ubuntu-latest (26.04) a set written for the pool's release may not resolve, and its entry would go unread.
+test('CI_KIT_POOL_FALLBACK=hosted warms the package cache on the moved gates\' image', () => {
+  const dir = join(repo, 'pool-apt-config');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'ci-kit.yml'), 'version: 1\nsetup: {apt: [postgresql-16]}\ngates:\n  - {name: big, run: x, lane: pool}\n');
+  const env = { CI_KIT_EVENT: 'schedule', CI_KIT_CONFIG: 'pool-apt-config/ci-kit.yml', CI_KIT_PRIVATE: 'true', CI_KIT_REF: 'refs/heads/main', CI_KIT_DEFAULT_BRANCH: 'main' };
+  const on = plan({ ...env, CI_KIT_POOL_FALLBACK: 'hosted' });
+  assert.equal(on.code, 0, on.err);
+  assert.deepEqual([on.json.apt_warm, on.json.apt_warm_images], [['postgresql-16'], ['ubuntu-24.04']]);
+  // Off the switch the pool's image carries the set, so there is nothing to warm.
+  const off = plan(env);
+  assert.equal(off.code, 0, off.err);
+  assert.deepEqual([off.json.apt_warm, off.json.apt_warm_images], [[], []]);
 });
 
 test('a CI_KIT_POOL_FALLBACK other than hosted fails the plan', () => {
@@ -205,7 +221,7 @@ gates:
   assert.deepEqual(all.json.gates.map((g) => g.name), ['img-lib', 'img-docs', 'img-src']);
   // A push that changes nothing a cache gate watches plans nothing: the run is the plan and the verdict.
   const none = plan({ ...env, CI_KIT_BASE: head });
-  assert.deepEqual(none.json, { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: true, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(none.json, { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: true, apt_cache: '', apt_warm: [], apt_warm_images: [] });
 });
 
 // head renames src/a.js to lib/a.js: a push touches lib/** and src/**, not docs/**.
@@ -282,16 +298,16 @@ gates:
   const lint = { name: 'lint', job: 'lint', seed: null, run: 'pnpm lint', runs_on: ['ubuntu-latest'], timeout: 30, job_timeout: 30, setup, artifacts: [], env: {}, build_cache: null, cache: null };
   const pr = plan({ ...env, CI_KIT_EVENT: 'pr' });
   assert.equal(pr.code, 0, pr.err);
-  assert.deepEqual(pr.json, { gates: [unit, lint], selected: ['unit', 'lint'], pool: true, pool_fallback: [], note: '', cache_write: false, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(pr.json, { gates: [unit, lint], selected: ['unit', 'lint'], pool: true, pool_fallback: [], note: '', cache_write: false, apt_cache: '', apt_warm: [], apt_warm_images: [] });
   const ref = plan({ ...env, CI_KIT_EVENT: 'ci-ref', CI_KIT_REF: 'refs/heads/ci/x-0123abcd-456789', CI_KIT_HEAD_MESSAGE: 'ci-gate x\n\nCI-Gates: unit, e2e\n' });
-  assert.deepEqual(ref.json, { gates: [unit, e2e], selected: ['unit', 'e2e'], pool: true, pool_fallback: [], note: '', cache_write: false, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(ref.json, { gates: [unit, e2e], selected: ['unit', 'e2e'], pool: true, pool_fallback: [], note: '', cache_write: false, apt_cache: '', apt_warm: [], apt_warm_images: [] });
   const all = plan({ ...env, CI_KIT_EVENT: 'dispatch', CI_KIT_BASE: '', CI_KIT_REF: 'refs/heads/main' });
-  assert.deepEqual(all.json, { gates: [unit, e2e, lint], selected: ['unit', 'e2e', 'lint'], pool: true, pool_fallback: [], note: '', cache_write: true, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(all.json, { gates: [unit, e2e, lint], selected: ['unit', 'e2e', 'lint'], pool: true, pool_fallback: [], note: '', cache_write: true, apt_cache: '', apt_warm: [], apt_warm_images: [] });
   // Such a caller never pushes to its default branch; if it did, nothing would run, and no pool box be woken.
   for (const before of [base, '']) {
     const push = plan({ ...env, CI_KIT_EVENT: 'push', CI_KIT_BASE: before, CI_KIT_REF: 'refs/heads/main' });
     assert.equal(push.code, 0, push.err);
-    assert.deepEqual(push.json, { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: true, apt_cache: '', apt_warm: [] });
+    assert.deepEqual(push.json, { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: true, apt_cache: '', apt_warm: [], apt_warm_images: [] });
   }
 });
 

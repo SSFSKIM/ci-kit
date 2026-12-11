@@ -92,6 +92,7 @@ test('planOutput shapes I3: runs_on per lane, setup resolved, pool flag', () => 
     cache_write: false,
     apt_cache: '',
     apt_warm: [],
+    apt_warm_images: [],
   });
 });
 
@@ -233,7 +234,7 @@ test('planOutput says whether the build cache is written', () => {
 });
 
 test('planOutput of an empty selection says so', () => {
-  assert.deepEqual(planOutput(config, []), { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: false, apt_cache: '', apt_warm: [] });
+  assert.deepEqual(planOutput(config, []), { gates: [], selected: [], pool: false, pool_fallback: [], note: 'no gates selected', cache_write: false, apt_cache: '', apt_warm: [], apt_warm_images: [] });
 });
 
 // The package cache (docs/adopting.md, "Package cache"): its key names the declared apt set, whatever the order or
@@ -251,14 +252,41 @@ test('planOutput names the declared apt set for the package cache key', () => {
 test('planOutput warms the package cache on the default branch for a hosted gate with the shared setup', () => {
   const warm = (gates, cacheWrite = true) => {
     const c = parseConfig(`version: 1\nsetup: {apt: [zsh, cowsay, zsh]}\ngates: ${gates}`, { isPrivate: true });
-    return planOutput(c, [], { cacheWrite }).apt_warm;
+    const { apt_warm: apt, apt_warm_images: images } = planOutput(c, [], { cacheWrite });
+    return { apt, images };
   };
-  assert.deepEqual(warm('[{name: a, run: x}]'), ['cowsay', 'zsh']);
-  assert.deepEqual(warm('[{name: a, run: x}]', false), [], 'another ref writes what only that ref reads');
-  assert.deepEqual(warm('[{name: a, run: x, setup: false}]'), [], 'no job applies the packages');
-  assert.deepEqual(warm('[{name: a, run: x, lane: pool}, {name: b, run: x, lane: mac}, {name: c, run: x, lane: hosted-macos}]'), [],
+  // The default: once, on the hosted lane's runner, whatever the number of hosted gates.
+  assert.deepEqual(warm('[{name: a, run: x}, {name: b, run: y}]'), { apt: ['cowsay', 'zsh'], images: ['ubuntu-latest'] });
+  const none = { apt: [], images: [] };
+  assert.deepEqual(warm('[{name: a, run: x}]', false), none, 'another ref writes what only that ref reads');
+  assert.deepEqual(warm('[{name: a, run: x, setup: false}]'), none, 'no job applies the packages');
+  assert.deepEqual(warm('[{name: a, run: x, lane: pool}, {name: b, run: x, lane: mac}, {name: c, run: x, lane: hosted-macos}]'), none,
     'self-hosted lanes bake their packages, and macOS installs no apt');
-  assert.deepEqual(planOutput(config, [], { cacheWrite: true }).apt_warm, [], 'no apt declared');
+  const { apt_warm: apt, apt_warm_images: images } = planOutput(config, [], { cacheWrite: true });
+  assert.deepEqual({ apt, images }, none, 'no apt declared');
+});
+
+// The key names the image's release (gates.yml), so the warm job runs on each image a reader runs on: an entry saved on
+// another is never read, and the set may not resolve there.
+test('planOutput warms the package cache on each image its readers run on', () => {
+  const c = parseConfig(`
+version: 1
+setup: {apt: [zsh]}
+gates:
+  - {name: a, run: x}
+  - {name: b, run: x, setup: false}
+  - {name: c, run: x, lane: hosted-macos, image: xcode-27}
+`, { isPrivate: true });
+  const images = (gates) => planOutput({ ...c, gates }, [], { cacheWrite: true }).apt_warm_images;
+  const [a, b, mac] = c.gates;
+  // A hosted gate with an image of its own is read there (the config admits image: on hosted-macos alone, so these set
+  // it on the parsed gate, as the outage switch does), and each image is listed once, sorted.
+  assert.deepEqual(images([{ ...a, image: 'ubuntu-24.04-arm' }, a, { ...a, name: 'a2', image: 'ubuntu-24.04-arm' }]), ['ubuntu-24.04-arm', 'ubuntu-latest']);
+  assert.deepEqual(images([{ ...a, image: 'ubuntu-22.04' }, mac]), ['ubuntu-22.04'], 'only the hosted Linux lane reads the cache');
+  // A gate without the shared setup reads nothing, whatever image it names.
+  assert.deepEqual(images([a, { ...b, image: 'ubuntu-22.04' }]), ['ubuntu-latest']);
+  // The selection does not narrow it: the default branch's entries serve every ref's runs.
+  assert.deepEqual(planOutput({ ...c, gates: [{ ...a, image: 'ubuntu-22.04' }, a] }, [a], { cacheWrite: true }).apt_warm_images, ['ubuntu-22.04', 'ubuntu-latest']);
 });
 
 // The outage switch (docs/adopting.md, "When the pool is down"): a pool gate planned as a hosted one.
@@ -295,10 +323,20 @@ gates:
   assert.deepEqual(planOutput(c, [c.gates[3]], { poolFallback: true }).pool_fallback, []);
 });
 
-test('poolFallback counts a moved pool gate as a hosted reader of the package cache', () => {
+test('poolFallback counts a moved pool gate as a hosted reader of the package cache, on the image it moved to', () => {
   const c = parseConfig('version: 1\nsetup: {apt: [zsh]}\ngates: [{name: a, run: x, lane: pool}]', { isPrivate: true });
   assert.deepEqual(planOutput(c, [], { cacheWrite: true }).apt_warm, []);
-  assert.deepEqual(planOutput(c, [], { cacheWrite: true, poolFallback: true }).apt_warm, ['zsh']);
+  assert.deepEqual(planOutput(c, [], { cacheWrite: true }).apt_warm_images, []);
+  const moved = planOutput(c, c.gates, { cacheWrite: true, poolFallback: true });
+  assert.deepEqual(moved.apt_warm, ['zsh']);
+  // Warmed where the moved gate runs, not on ubuntu-latest, whose release the set was not written for.
+  assert.deepEqual(moved.apt_warm_images, ['ubuntu-24.04']);
+  assert.deepEqual(moved.apt_warm_images, moved.gates[0].runs_on);
+  // Beside a plain hosted gate, both images; off the default branch, neither.
+  const mixed = parseConfig('version: 1\nsetup: {apt: [zsh]}\ngates: [{name: a, run: x, lane: pool}, {name: b, run: x}]', { isPrivate: true });
+  assert.deepEqual(planOutput(mixed, [], { cacheWrite: true, poolFallback: true }).apt_warm_images, ['ubuntu-24.04', 'ubuntu-latest']);
+  assert.deepEqual(planOutput(mixed, [], { cacheWrite: true }).apt_warm_images, ['ubuntu-latest']);
+  assert.deepEqual(planOutput(mixed, [], { poolFallback: true }).apt_warm_images, []);
 });
 
 test('bases: on a PR, a gate runs only into a listed base branch, by exact name', () => {

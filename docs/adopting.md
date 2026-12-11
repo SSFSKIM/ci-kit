@@ -256,7 +256,9 @@ has none, so deleting the repository's copy then exposes the organization's.
 - `CI_KIT_POOL_FALLBACK=hosted`: every `pool` gate runs as a `hosted` gate would (the same setup steps and package cache),
   on `ubuntu-24.04`, the pool image's release, so an apt set written for the pool still resolves (`ubuntu-latest`
   is 26.04), with its `timeout` doubled up to 360 minutes, and no pool VM is requested. Other lanes
-  are unchanged; any other value fails the plan.
+  are unchanged; any other value fails the plan. The [package cache](#package-cache)'s warm job runs on `ubuntu-24.04`
+  as well, from the default branch's first run after the switch is set, so the moved gates restore entries saved for
+  their own release; until then they download from the mirror.
 
 Setting them moves nothing already queued: a job waiting on the pool keeps its labels. And only a new plan reads
 them: a rerun of failed jobs or of one job reuses the run's old plan, pool labels included, and so do the pool
@@ -584,16 +586,20 @@ versions.
 The cache is written by a job of its own, `package cache`, on the default branch only, as the build cache is (and for
 the same reason: an entry written on a `ci/**` ref or a pull request is read by nothing but that ref's own later runs).
 It runs on every planned run of the default branch whose config has a `hosted` gate with the shared setup and an `apt`
-list. When its entry already exists it stops after a lookup; otherwise it downloads the declared set without
-installing it (`apt-get install --download-only --no-upgrade`, so names the image already has are left as the setup
-step leaves them) and saves it. It is not a gate: the verdict does not wait for it, and a failure leaves the run green.
-A mirror too slow for the download's 45-minute bound still leaves what it served, the file it had begun included:
-that is saved under a key of its own (`ci-kit-apt-1-partial-...`), which the next warm resumes from (apt continues a
-begun file where it stopped) and a gate reads only when no complete entry of any set exists. The warm job looks first
-for this image's cut-short download, then as a gate does, an older image's last, so that a slow mirror across an image
-change still converges. The download runs in a process group of its own: when its bound ends the step, the `apt-get`
-it started under sudo keeps running, and before saving, the job stops that group and no other apt. On 2026-11-10 one warm
-fetched the whole set in 22–48 s and another, the same hour, spent 37 minutes on `texlive-fonts-extra` alone.
+list, once on each image those gates run on, as `package cache (<image>)`: `ubuntu-latest` for the `hosted` lane, and
+`ubuntu-24.04` too while the outage switch moves the `pool` gates there ([When the pool is
+down](#when-the-pool-is-down)). The key names the image's release, so an entry saved on another image would go unread,
+and a set written for one release may not resolve on another. When its entry already exists it stops after a lookup;
+otherwise it downloads the declared set without installing it (`apt-get install --download-only --no-upgrade`, so names
+the image already has are left as the setup step leaves them) and saves it. It is not a gate: the verdict does not wait
+for it, and a failure leaves the run green. A mirror too slow for the download's 45-minute bound still leaves what it
+served, the file it had begun included: that is saved under a key of its own (`ci-kit-apt-1-partial-...`), which the
+next warm resumes from (apt continues a begun file where it stopped) and a gate reads only when no complete entry of any
+set exists. The warm job looks first for this image's cut-short download, then as a gate does, an older image's last, so
+that a slow mirror across an image change still converges. The download runs in a process group of its own: when its
+bound ends the step, the `apt-get` it started under sudo keeps running, and before saving, the job stops that group and
+no other apt. On 2026-11-10 one warm fetched the whole set in 22–48 s and another, the same hour, spent 37 minutes on
+`texlive-fonts-extra` alone.
 
 The caller's `on:` therefore gains the default branch's pushes and a schedule, the same lines as the build cache's
 seeds:
@@ -607,8 +613,8 @@ seeds:
 ```
 
 A push to the default branch plans only `build_cache` and `cache` gates (often none), so a merge costs a plan job, the
-lookup (about 15 s) and the verdict, and a merge that changes the `apt` list saves the new set right away. The schedule
-saves a new image's set within the week even without a merge.
+lookup (about 15 s, on each image) and the verdict, and a merge that changes the `apt` list saves the new set right
+away. The schedule saves a new image's set within the week even without a merge.
 
 - **The key.** `ci-kit-apt-1-<ImageOS>-<arch>-<set>-<ImageVersion>`, `<set>` a hash of the sorted `apt` names. The
   image version moves about weekly, which refreshes the packages to the mirror's current versions; until the new
