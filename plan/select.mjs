@@ -59,7 +59,8 @@ export function selectGates(config, { event, explicit = null, explicitSource = '
 // The outage switch (docs/adopting.md, "When the pool is down"): with poolFallback, a pool gate is planned as a hosted
 // one, its timeout doubled (the hosted box is smaller than the pool's), within GitHub's 360-minute job bound.
 // It runs on ubuntu-24.04, the release the pool's job image is built on, not ubuntu-latest: a repository's declared apt
-// set is written for the pool's release, and ubuntu-latest moved to 26.04, where postgresql-16 is not to be had.
+// set is written for the pool's release, and ubuntu-latest moved to 26.04, where postgresql-16 is not to be had. The
+// package cache's warm job runs there too (apt_warm_images), so the moved gates read entries of their own release.
 const MAX_TIMEOUT = 360;
 const FALLBACK_IMAGE = 'ubuntu-24.04';
 const fallback = (gate) => ({ ...gate, lane: 'hosted', image: FALLBACK_IMAGE, cpus: null, timeout: Math.min(gate.timeout * 2, MAX_TIMEOUT) });
@@ -83,14 +84,18 @@ const withSeeds = (job, n) => [job, ...Array.from({ length: n - 1 }, (_, i) => (
 
 // cacheWrite: whether the build_cache gates write the cache as well as read it (plan.mjs decides). It is the package
 // cache's rule too: apt_warm, the declared apt set the warm job downloads, is empty off the default branch, and when no
-// hosted Linux gate applies the shared setup (self-hosted lanes bake their packages into the image).
+// hosted Linux gate applies the shared setup (self-hosted lanes bake their packages into the image). Those gates are the
+// cache's readers, selected or not (the default branch's entries serve every ref), and apt_warm_images is the images
+// they run on: the warm job runs once on each, since every key names its image's release (gates.yml), so a gate reads
+// only entries saved on its own.
 // poolFallback: every pool gate runs as a hosted gate; pool_fallback names the selected ones it moved.
 // seeding: the run is a seed (a schedule, or a push to the default branch), which plans a cache gate's seeds.
 // selected: the selected gates' names, each once whatever its jobs, which the run is told as CI_KIT_GATES.
 export function planOutput(config, selected, { cacheWrite = false, poolFallback = false, seeding = false } = {}) {
   const place = (g) => (poolFallback && g.lane === 'pool' ? fallback(g) : g);
   const placed = selected.map(place);
-  const readers = config.gates.map(place).some((g) => g.lane === 'hosted' && g.setup);
+  const readers = config.gates.map(place).filter((g) => g.lane === 'hosted' && g.setup);
+  const warm = cacheWrite && readers.length > 0 && config.setup.apt.length > 0;
   return {
     gates: placed.flatMap((g) => withSeeds({
       name: g.name,
@@ -111,6 +116,7 @@ export function planOutput(config, selected, { cacheWrite = false, poolFallback 
     note: selected.length === 0 ? 'no gates selected' : '',
     cache_write: cacheWrite,
     apt_cache: aptCacheKey(config.setup.apt),
-    apt_warm: cacheWrite && readers ? [...new Set(config.setup.apt)].sort() : [],
+    apt_warm: warm ? [...new Set(config.setup.apt)].sort() : [],
+    apt_warm_images: warm ? [...new Set(readers.map((g) => RUNS_ON.hosted(g)[0]))].sort() : [],
   };
 }

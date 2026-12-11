@@ -89,6 +89,8 @@ test('a job name folds to its gate: shards, prefixes, control jobs, summary part
   assert.deepEqual(gateOf('ci / plan', KIT), { gate: null, shard: null, kind: 'control', variant: null });
   assert.deepEqual(gateOf('ci / verdict', KIT).kind, 'control');
   assert.deepEqual(gateOf('ci / package cache', KIT).kind, 'control');
+  // The warm job is a matrix over images (gates.yml), which GitHub names `package cache (<image>)`.
+  assert.deepEqual(gateOf('ci / package cache (ubuntu-24.04)', KIT).kind, 'control');
   assert.deepEqual(gateOf('ci / mods-types', DOPER).gate, 'mods-types');
   // A seed run's copy of a cache gate (gates.yml) is its gate's, an attempt apart; no shard, since the gate's own job
   // is not among them.

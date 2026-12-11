@@ -136,9 +136,11 @@ test('the apt configuration step writes the drop-in, the directory and the keys'
 });
 
 test('the warm job saves on the default branch, from the hosted lane runner, the same files the gates restore', () => {
-  assert.equal(warm.if, "needs.plan.outputs.apt_warm != '[]' && needs.plan.outputs.apt_warm != ''");
-  const hosted = parseConfig('version: 1\ngates: [{name: a, run: x}]', { isPrivate: false });
-  assert.deepEqual([warm['runs-on']], planOutput(hosted, hosted.gates).gates[0].runs_on, 'the key names the image the hosted gates run on');
+  const hosted = parseConfig('version: 1\nsetup: {apt: [cowsay]}\ngates: [{name: a, run: x}]', { isPrivate: false });
+  const plan = planOutput(hosted, hosted.gates, { cacheWrite: true });
+  // The default: one job, on the runner the hosted gates run on, whose image the key names.
+  assert.deepEqual(plan.apt_warm_images, plan.gates[0].runs_on);
+  assert.deepEqual(plan.apt_warm_images, ['ubuntu-latest']);
   assert.equal(warm['continue-on-error'], true, 'a failed warm leaves the run green');
   assert.ok(!(workflow.jobs.verdict.needs ?? []).includes('package-cache'));
   const point = step(warm.steps, 'Point apt at the package cache');
@@ -154,6 +156,32 @@ test('the warm job saves on the default branch, from the hosted lane runner, the
   for (const name of ['Restore an older package cache', 'Download the declared packages', 'Save the package cache']) {
     assert.equal(step(warm.steps, name).if, "steps.lookup.outputs.cache-hit != 'true'", name);
   }
+});
+
+// The key names the image's release, so a warm on another image than its readers' saves what none of them reads.
+test('the warm job runs once on each image the plan names, and is skipped when it names none', () => {
+  const plan = workflow.jobs.plan;
+  assert.equal(plan.outputs.apt_warm_images, '${{ steps.plan.outputs.apt_warm_images }}');
+  assert.ok(step(plan.steps, 'Plan').run.includes('echo "apt_warm_images=$(jq -c .apt_warm_images "$RUNNER_TEMP/plan.json")"'));
+  assert.equal(warm.strategy.matrix.image, '${{ fromJSON(needs.plan.outputs.apt_warm_images) }}');
+  assert.equal(warm['runs-on'], '${{ matrix.image }}');
+  assert.equal(warm.strategy['fail-fast'], false, 'one image\'s failure leaves the others to finish');
+  // GitHub adds the image to a matrix job's name; a skipped one keeps the bare name, a control job for history.
+  assert.equal(warm.name, 'package cache');
+  const runs = (config, options) => {
+    const out = planOutput(config, config.gates, { cacheWrite: true, ...options });
+    const ran = evaluate(warm.if, { needs: { plan: { outputs: { apt_warm_images: JSON.stringify(out.apt_warm_images) } } } });
+    return ran ? out.apt_warm_images : null;
+  };
+  const pool = parseConfig('version: 1\nsetup: {apt: [postgresql-16]}\ngates: [{name: big, run: x, lane: pool}, {name: unit, run: y}]', { isPrivate: true });
+  const moved = planOutput(pool, pool.gates, { poolFallback: true });
+  assert.deepEqual(runs(pool, { poolFallback: true }), [moved.gates[0].runs_on[0], moved.gates[1].runs_on[0]]);
+  assert.deepEqual(runs(pool, { poolFallback: true }), ['ubuntu-24.04', 'ubuntu-latest']);
+  assert.deepEqual(runs(pool, {}), ['ubuntu-latest']);
+  assert.equal(runs(pool, { cacheWrite: false }), null, 'off the default branch');
+  const bare = parseConfig('version: 1\nsetup: {apt: [zsh]}\ngates: [{name: a, run: x, setup: false}]', { isPrivate: true });
+  assert.equal(runs(bare, {}), null, 'no hosted gate applies the setup');
+  assert.equal(evaluate(warm.if, { needs: { plan: { outputs: { apt_warm_images: '' } } } }), false, 'a plan with no output');
 });
 
 test('a warm cut short saves what it downloaded apart, and the next warm resumes from it', () => {
