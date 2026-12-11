@@ -1,5 +1,5 @@
 {"repos":[{"repo":"SSFSKIM/ci-kit-sandbox","providers":[{"provider":"ec2","account":"290475840169"},{"provider":"gce"}]},{"repo":"SSFSKIM/MAWS","allow_public":true,"providers":[{"provider":"ec2","account":"290475840169"},{"provider":"gce"}]},{"repo":"SSFSKIM/manim-master","providers":[{"provider":"ec2","account":"290475840169"},{"provider":"gce"}]}],
- "project":"ssfskim-ci-kit","network":"ci-kit",
+ "project":"ssfskim-ci-pool","network":"ci-kit",
  "placements":[
   {"region":"us-west4","subnetwork":"ci-kit-us-west4","zones":["us-west4-a","us-west4-b","us-west4-c"],
    "machines":{"2":"c4d-highcpu-2","4":"c4d-highcpu-4","8":"c4d-highcpu-8","16":"c4d-highcpu-16"},

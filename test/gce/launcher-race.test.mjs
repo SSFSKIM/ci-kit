@@ -330,7 +330,7 @@ test('learning how unsettled inserts ended reads each zone once, never holds a s
   for (const [alloc, zone] of [['west00000a', 'us-west4-a'], ['west00000b', 'us-west4-a'], ['cent00000a', 'us-central1-a']]) {
     const row = { ...launchRow({ alloc, repo: SBX, cpus: 4, at: w.now() - 50_000, config: COMMIT, reserved: 4 }), slow: [{ zone, outcome: 'unknown', sent: new Date(w.now() - 49_000).toISOString() }] };
     w.gh.comments.push({ id: 9000 + w.gh.comments.length, issue: 1, body: renderRow(row), updated_at: new Date(w.now()).toISOString() });
-    const target = `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-kit/zones/${zone}/instances/${instanceName(alloc)}`;
+    const target = `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-pool/zones/${zone}/instances/${instanceName(alloc)}`;
     w.g.ops.push({ name: `op-${alloc}`, zone, operationType: 'insert', status: 'DONE', insertTime: new Date(w.now() - 49_000).toISOString(), endTime: ended, targetLink: target, selfLink: `${target}-op` });
   }
   w.hooks.zoneOperations = (zone) => (zone === 'us-west4-a' ? new Promise(() => {}) : null); // that zone's read hangs
@@ -435,7 +435,7 @@ test('a settlement whose ledger write outlasts the read budget is written before
     state: 'deleting', end: 'done', deleted: new Date(w.now() - 30_000).toISOString(),
   };
   w.gh.comments.push({ id: 9100, issue: 1, body: renderRow(row), updated_at: new Date(w.now()).toISOString() });
-  const target = `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-kit/zones/us-west4-a/instances/${instanceName(alloc)}`;
+  const target = `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-pool/zones/us-west4-a/instances/${instanceName(alloc)}`;
   const ended = new Date(at + 61_000).toISOString();
   w.g.ops.push({ name: 'op-d', zone: 'us-west4-a', operationType: 'insert', status: 'DONE', insertTime: new Date(at + 1_000).toISOString(), endTime: ended, targetLink: target, selfLink: `${target}-op` });
   let release;
@@ -506,7 +506,7 @@ test('an unsettled insert is matched to its own operation: an earlier refused at
     const alloc = 'same00000a';
     const name = instanceName(alloc);
     const sent = w.now() - 30_000;
-    const target = `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-kit/zones/us-central1-a/instances/${name}`;
+    const target = `https://www.googleapis.com/compute/v1/projects/ssfskim-ci-pool/zones/us-central1-a/instances/${name}`;
     const op = (id, status, insertTime, extra) => ({ name: id, zone: 'us-central1-a', operationType: 'insert', status, insertTime: new Date(insertTime).toISOString(), targetLink: target, selfLink: `${target.replace(/instances\/.*/, 'operations/')}${id}`, ...extra });
     // The spot attempt, refused, then the standard attempt in the same zone under the same name, still running.
     w.g.ops.push(op('op-spot', 'DONE', sent - 20_000, { endTime: new Date(sent - 15_000).toISOString(), error: { errors: [{ code: 'ZONE_RESOURCE_POOL_EXHAUSTED' }] } }));

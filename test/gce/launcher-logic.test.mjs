@@ -22,7 +22,7 @@ const MIN = 60_000;
 const L = (n) => ['self-hosted', 'ci-kit-pool', `cpus-${n}`];
 
 // As the aggregated instances list returns one (recorded 2026-10-16; fields the launcher reads).
-const ZONE = 'https://www.googleapis.com/compute/v1/projects/ssfskim-ci-kit/zones/us-central1-a';
+const ZONE = 'https://www.googleapis.com/compute/v1/projects/ssfskim-ci-pool/zones/us-central1-a';
 function instance({ alloc, repo = SBX, cpus = 4, status = 'RUNNING', age = 2 * MIN, machine = 'c3d-highcpu-4', labels = {} }) {
   return {
     kind: 'compute#instance', name: instanceName(alloc), status, zone: ZONE,
@@ -70,10 +70,10 @@ test('viewInstance reads the fields the launcher decides on', () => {
   assert.deepEqual({ ...v, raw: undefined }, {
     name: `ci-kit-gce-${A(1)}`, alloc: A(1), zone: 'us-central1-a', machine: 'e2-highcpu-2', vcpus: 2, status: 'RUNNING',
     created: T0 - 2 * MIN, running: T0 - 44_000 + 40, repoLabel: 'ssfskim--ci-kit-sandbox', cpus: 2, provisioning: 'spot', config: null, diskType: null, egress: null, raw: undefined,
-    provider: 'gce', account: 'ssfskim-ci-kit', region: 'us-central1', id: null, runner: `ci-kit-gce-${A(1)}`,
+    provider: 'gce', account: 'ssfskim-ci-pool', region: 'us-central1', id: null, runner: `ci-kit-gce-${A(1)}`,
     size: 2, labels: ['self-hosted', 'ci-kit-pool', 'cpus-2', 'ci-kit-gce'], state: 'running', createdAt: '2026-10-16T11:58:00.000Z',
     candidate: {
-      provider: 'gce', account: 'ssfskim-ci-kit', region: 'us-central1', zone: 'us-central1-a', size: 2,
+      provider: 'gce', account: 'ssfskim-ci-pool', region: 'us-central1', zone: 'us-central1-a', size: 2,
       labels: ['self-hosted', 'ci-kit-pool', 'cpus-2', 'ci-kit-gce'], machine: 'e2-highcpu-2', family: 'e2', vcpus: 2, memoryGiB: 2, arch: 'x86_64',
       provisioning: 'spot', subnet: null, disk: { type: 'pd-balanced', sizeGB: null }, price: { source: 'gce-catalog', at: '2026-10-16T00:00:00Z' },
     },
@@ -233,7 +233,7 @@ test('capacity moves to the next zone, and after every zone refused spot the sam
   assert.deepEqual(tried, ['c3d-highcpu-8/spot@a', 'c3d-highcpu-8/spot@b', 'c3d-highcpu-8/spot@c', 'c3d-highcpu-8/spot@f', 'c3d-highcpu-8/standard@a']);
   assert.deepEqual(result.placement, {
     machine: 'c3d-highcpu-8', provisioning: 'standard', zone: 'us-central1-a', placement: CFG.placements[0],
-    provider: 'gce', account: 'ssfskim-ci-kit', region: 'us-central1', size: 8,
+    provider: 'gce', account: 'ssfskim-ci-pool', region: 'us-central1', size: 8,
     labels: ['self-hosted', 'ci-kit-pool', 'cpus-8', 'ci-kit-gce'], family: 'c3d', vcpus: 8, memoryGiB: 16, arch: 'x86_64',
     subnet: 'ci-kit-us-central1', disk: { type: 'pd-balanced', sizeGB: 50 }, price: { source: 'gce-catalog', at: '2026-10-16T00:00:00Z' },
   });
@@ -275,7 +275,7 @@ test('any other failure stops the walk as a failure', async () => {
 test('a job VM: spot with a DELETE run limit, no service account, the JIT config in metadata, I12 labels, the kit subnetwork', () => {
   const body = jobInstance({
     alloc: A(1), zone: 'us-central1-b', machine: 'c3d-highcpu-8', provisioning: 'spot', repo: SBX, cpus: 8,
-    image: 'projects/ssfskim-ci-kit/global/images/ci-kit-runner-x', jit: 'JITCONFIG', placement: CFG.placements[0], cfg: CFG, config: 'abcdef0123456789',
+    image: 'projects/ssfskim-ci-pool/global/images/ci-kit-runner-x', jit: 'JITCONFIG', placement: CFG.placements[0], cfg: CFG, config: 'abcdef0123456789',
   });
   assert.equal(body.name, `ci-kit-gce-${A(1)}`);
   assert.equal(body.machineType, 'zones/us-central1-b/machineTypes/c3d-highcpu-8');
@@ -291,7 +291,7 @@ test('a job VM: spot with a DELETE run limit, no service account, the JIT config
   assert.equal(disk.autoDelete, true);
   assert.deepEqual(disk.initializeParams.labels, { 'ci-kit': 'gce', 'ci-kit-alloc': A(1) });
   assert.equal(disk.initializeParams.diskSizeGb, '50');
-  assert.equal(disk.initializeParams.sourceImage, 'projects/ssfskim-ci-kit/global/images/ci-kit-runner-x');
+  assert.equal(disk.initializeParams.sourceImage, 'projects/ssfskim-ci-pool/global/images/ci-kit-runner-x');
   assert.deepEqual(body.metadata.items, [{ key: 'enable-guest-attributes', value: 'TRUE' }, { key: 'ci-kit-jit', value: 'JITCONFIG' }, { key: 'ci-kit-repo', value: SBX }, { key: 'ci-kit-provisioning', value: 'spot' }]);
   assert.equal(body.networkInterfaces[0].subnetwork, 'regions/us-central1/subnetworks/ci-kit-us-central1');
   const std = jobInstance({ alloc: A(1), zone: 'us-central1-b', machine: 'c3d-highcpu-8', provisioning: 'standard', placement: CFG.placements[0], repo: SBX, cpus: 8, image: 'i', jit: 'j', cfg: CFG, config: 'bundled' });

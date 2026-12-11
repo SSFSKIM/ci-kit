@@ -4,10 +4,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createGce, GceError, accessToken } from '../../lib/gce.mjs';
 
-const BASE = 'https://compute.googleapis.com/compute/v1/projects/ssfskim-ci-kit';
+const BASE = 'https://compute.googleapis.com/compute/v1/projects/ssfskim-ci-pool';
 const json = (status, body) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
 // Recorded 2026-10-16: GET of a missing instance.
-const NOT_FOUND = { error: { code: 404, message: "The resource 'projects/ssfskim-ci-kit/zones/us-central1-a/instances/nope' was not found", errors: [{ message: 'x', domain: 'global', reason: 'notFound' }] } };
+const NOT_FOUND = { error: { code: 404, message: "The resource 'projects/ssfskim-ci-pool/zones/us-central1-a/instances/nope' was not found", errors: [{ message: 'x', domain: 'global', reason: 'notFound' }] } };
 
 function fake(routes) {
   const calls = [];
@@ -22,7 +22,7 @@ function fake(routes) {
 
 const gceWith = (routes) => {
   const f = fake(routes);
-  return { f, gce: createGce({ project: 'ssfskim-ci-kit', token: async () => 'tok', fetchImpl: f.fetchImpl, sleep: async () => {} }) };
+  return { f, gce: createGce({ project: 'ssfskim-ci-pool', token: async () => 'tok', fetchImpl: f.fetchImpl, sleep: async () => {} }) };
 };
 
 test('a missing instance reads as null, and its guest attribute as an error the caller can tell', async () => {
@@ -119,8 +119,8 @@ test('image labels are set with the image\'s fingerprint, read fresh', async () 
 });
 
 test('a secret is read as its latest version\'s text', async () => {
-  const f = fake([['GET https://secretmanager.googleapis.com/v1/projects/ssfskim-ci-kit/secrets/ci-kit-app-id/versions/latest:access', json(200, { name: 'x', payload: { data: Buffer.from('5337915').toString('base64') } })]]);
-  const gce = createGce({ project: 'ssfskim-ci-kit', token: async () => 'tok', fetchImpl: f.fetchImpl });
+  const f = fake([['GET https://secretmanager.googleapis.com/v1/projects/ssfskim-ci-pool/secrets/ci-kit-app-id/versions/latest:access', json(200, { name: 'x', payload: { data: Buffer.from('5337915').toString('base64') } })]]);
+  const gce = createGce({ project: 'ssfskim-ci-pool', token: async () => 'tok', fetchImpl: f.fetchImpl });
   assert.equal(await gce.secret('ci-kit-app-id'), '5337915');
 });
 
@@ -201,7 +201,7 @@ test('an insert past its deadline fails as accepted and pending, carrying its op
     ['POST /zones/z/instances', json(200, op)],
     ['POST /zones/z/operations/op-4/wait', () => { clock += 30_000; return json(200, op); }],
   ]);
-  const gce = createGce({ project: 'ssfskim-ci-kit', token: async () => 'tok', fetchImpl: f.fetchImpl, sleep: async () => {}, now: () => clock });
+  const gce = createGce({ project: 'ssfskim-ci-pool', token: async () => 'tok', fetchImpl: f.fetchImpl, sleep: async () => {}, now: () => clock });
   await assert.rejects(gce.insertInstance('z', { name: 'b' }, { deadlineMs: 40_000 }), (e) => {
     assert.equal(e.accepted, true);
     assert.equal(e.finished, false);
@@ -223,7 +223,7 @@ test('an operation that finished with an error is marked finished; a wait call t
     ['POST /zones/z/instances', json(200, op())],
     ['POST /zones/z/operations/op-5/wait', () => { clock += 30_000; return json(503, { error: { code: 503, message: 'backend error' } }); }],
   ]);
-  const lost = createGce({ project: 'ssfskim-ci-kit', token: async () => 'tok', fetchImpl: f.fetchImpl, sleep: async () => {}, now: () => clock });
+  const lost = createGce({ project: 'ssfskim-ci-pool', token: async () => 'tok', fetchImpl: f.fetchImpl, sleep: async () => {}, now: () => clock });
   await assert.rejects(lost.insertInstance('z', { name: 'b' }, { deadlineMs: 100_000 }),
     (e) => e.finished === false && e.accepted === true && e.status === 503);
   assert.equal(f.calls.filter((c) => c.key.includes('/wait')).length, 4);
@@ -292,7 +292,7 @@ test('placements: a listing names the zones it read whole (every zone has a scop
 });
 
 test('Cloud Monitoring time series are read with the filter, interval and aggregation asked, across pages', async () => {
-  const MON = 'https://monitoring.googleapis.com/v3/projects/ssfskim-ci-kit/timeSeries?';
+  const MON = 'https://monitoring.googleapis.com/v3/projects/ssfskim-ci-pool/timeSeries?';
   const series = (region, bytes) => ({ resource: { type: 'nat_gateway', labels: { region } }, points: [{ value: { int64Value: String(bytes) } }] });
   const { f, gce } = gceWith([
     [`GET ${MON}`, (key) => json(200, key.includes('pageToken=p2') ? { timeSeries: [series('us-west4', 7)] } : { timeSeries: [series('us-central1', 5)], nextPageToken: 'p2' })],
@@ -310,9 +310,9 @@ test('Cloud Monitoring time series are read with the filter, interval and aggreg
 });
 
 test('a time series page that reports execution errors or unreachable projects fails the read: a partial total is no total', async () => {
-  const MON = 'https://monitoring.googleapis.com/v3/projects/ssfskim-ci-kit/timeSeries?';
+  const MON = 'https://monitoring.googleapis.com/v3/projects/ssfskim-ci-pool/timeSeries?';
   const opts = { start: '2026-10-21T00:00:00Z', end: '2026-10-22T00:00:00Z' };
-  for (const extra of [{ executionErrors: [{ code: 4, message: 'deadline exceeded for some data' }] }, { unreachable: ['projects/ssfskim-ci-kit'] }]) {
+  for (const extra of [{ executionErrors: [{ code: 4, message: 'deadline exceeded for some data' }] }, { unreachable: ['projects/ssfskim-ci-pool'] }]) {
     const { gce } = gceWith([[`GET ${MON}`, json(200, { timeSeries: [{ points: [] }], ...extra })]]);
     await assert.rejects(gce.timeSeries('metric.type="x"', opts), /incomplete/);
   }
@@ -321,7 +321,7 @@ test('a time series page that reports execution errors or unreachable projects f
 });
 
 test('a region and a Cloud Quotas quotaInfo are read as the API returns them (the placements\' limits, spec M6)', async () => {
-  const CQ = 'https://cloudquotas.googleapis.com/v1/projects/ssfskim-ci-kit/locations/global/services/compute.googleapis.com/quotaInfos/CPUS-PER-VM-FAMILY-per-project-region';
+  const CQ = 'https://cloudquotas.googleapis.com/v1/projects/ssfskim-ci-pool/locations/global/services/compute.googleapis.com/quotaInfos/CPUS-PER-VM-FAMILY-per-project-region';
   const { f, gce } = gceWith([
     ['GET /regions/us-west4', json(200, { name: 'us-west4', quotas: [{ metric: 'IN_USE_ADDRESSES', limit: 8, usage: 0 }] })],
     [`GET ${CQ}`, json(200, { quotaId: 'CPUS-PER-VM-FAMILY-per-project-region', dimensionsInfos: [] })],

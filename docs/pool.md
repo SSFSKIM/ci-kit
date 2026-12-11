@@ -60,8 +60,8 @@ the VM's console, and the record outlives the VM:
   (see [GCE](#gce)). Each line arrives twice, once prefixed with the uptime in brackets and once with rsyslog's
   timestamp; the filter below keeps the bracketed copy:
   ```
-  gcloud logging read 'logName="projects/ssfskim-ci-kit/logs/serialconsole.googleapis.com%2Fserial_port_1_output" AND textPayload:"git watchdog" AND textPayload=~"^\["' \
-    --project=ssfskim-ci-kit --freshness=7d --order=asc --format='value(timestamp,labels."compute.googleapis.com/resource_name",textPayload)'
+  gcloud logging read 'logName="projects/ssfskim-ci-pool/logs/serialconsole.googleapis.com%2Fserial_port_1_output" AND textPayload:"git watchdog" AND textPayload=~"^\["' \
+    --project=ssfskim-ci-pool --freshness=7d --order=asc --format='value(timestamp,labels."compute.googleapis.com/resource_name",textPayload)'
   ```
 - **EC2:** the console keeps only its recent tail, and the job's own output follows a record into it. So the guest
   saves the first four records, up to 4 KiB each, in its state as they are made, and every exit report carries them
@@ -122,9 +122,24 @@ execution and schedules. The baked job images contain tools and caches, not the 
 
 ## GCE
 
-The GCE backend (spec §3a) runs each pool job on its own spot VM in the project `ssfskim-ci-kit`, booted from the
+The GCE backend (spec §3a) runs each pool job on its own spot VM in the project `ssfskim-ci-pool`, booted from the
 image family `ci-kit-runner`. Repos listed in `pool/config/gce.json` are served by the shared launcher, using
 each repo's configured GCE/EC2 provider preferences.
+
+The pool moved there from `ssfskim-ci-kit` on 2026-12-11, after that project's billing account was closed. The old
+project's stack is left as it was. Its Scheduler jobs could not be paused while its billing was closed, since that API
+refuses every call then. If its billing returns, pause `ci-kit-launcher-tick`, `ci-kit-pool-guard`,
+`ci-kit-bake-weekly` and `ci-kit-bake-check-hourly` there at once: its launcher would otherwise tick beside this one.
+Failing back means resuming them, deploying with `CI_KIT_PROJECT=ssfskim-ci-kit`, and running `gce/deploy.sh app-hook`
+there. A move to another project
+follows the same order: deploy every part with `CI_KIT_PROJECT` set, bake, then `launcher-schedule`, then `app-hook`.
+Ledger rows carry their project as `account`, and a non-final row of another account keeps its reservation, so the
+move waits until every row of the old account is final. A project under an organization needs two things the old one
+did not. First, the deploying account needs `roles/run.admin` and `roles/pubsub.admin` beside `roles/editor`, which
+cannot set IAM on Cloud Run jobs, services or topics. Second, under gce.json's `egress: external`, the project needs an
+exception to `compute.vmExternalIpAccess` when the organization denies external addresses; the bake's first insert
+is refused with a 412 naming that constraint otherwise. Its `IN_USE_ADDRESSES` quota then bounds the VMs in each
+region.
 
 | Piece | Where |
 |---|---|
@@ -238,7 +253,7 @@ GitHub. A tick:
    (under `egress: "nat"`, its region's NAT missing, misconfigured or out of ports), and the launcher logs it at ERROR each tick,
    `runner never online` with its zone and region, until the idle rule removes it. The first time, it also logs the
    last 40 lines of the VM's serial console (boot, systemd, the runner's own lines), which show where it stopped:
-   `gcloud logging read 'jsonPayload.event="runner-never-online-console"' --project=ssfskim-ci-kit --freshness=1h --format='value(jsonPayload.message)'`;
+   `gcloud logging read 'jsonPayload.event="runner-never-online-console"' --project=ssfskim-ci-pool --freshness=1h --format='value(jsonPayload.message)'`;
    then, with what those launches leave of `max_vcpus` and only when no queued job waits, pre-launches the VMs of
    each run that has begun before its pool jobs are queued (Pre-launch, below), and races an insert still unsettled
    after 20 s with a second allocation (The race of a slow insert, below). A launching row whose insert never settled
@@ -422,7 +437,7 @@ after `app-hook`, the receiver verifies the new signatures within 10 s (its copy
 App's page; the minute tick serves alone, as before M4.
 
 To check: GitHub's delivery log (the App's page → Advanced) shows each delivery's answer; the receiver's logs
-(`gcloud run services logs read ci-kit-webhook --region=us-central1 --project=ssfskim-ci-kit`) a line per published
+(`gcloud run services logs read ci-kit-webhook --region=us-central1 --project=ssfskim-ci-pool`) a line per published
 request (`tick requested: <repo> job <id>`) or refused signature; the launcher's a `tick request:` line per push and a
 `tick:` line per tick with its `trigger` (`scheduled` or `requested`) and `requests` (how many requests it served).
 
@@ -626,10 +641,10 @@ it fails if any rule allows ingress into `ci-kit`. Networks, routers and firewal
 carry the kit's. To check:
 
 ```
-gcloud compute networks list --project=ssfskim-ci-kit
-gcloud compute networks subnets list --project=ssfskim-ci-kit --network=ci-kit --format='table(name,region,ipCidrRange,privateIpGoogleAccess)'
-gcloud compute routers nats describe ci-kit-nat --router=ci-kit-router --region=us-central1 --project=ssfskim-ci-kit
-gcloud compute firewall-rules list --project=ssfskim-ci-kit --filter='network~/ci-kit$'   # expect: none
+gcloud compute networks list --project=ssfskim-ci-pool
+gcloud compute networks subnets list --project=ssfskim-ci-pool --network=ci-kit --format='table(name,region,ipCidrRange,privateIpGoogleAccess)'
+gcloud compute routers nats describe ci-kit-nat --router=ci-kit-router --region=us-central1 --project=ssfskim-ci-pool
+gcloud compute firewall-rules list --project=ssfskim-ci-pool --filter='network~/ci-kit$'   # expect: none
 ```
 
 A VM short of NAT ports shows as an error entry in the NAT's log (`resource.type="nat_gateway"`) and as
@@ -674,7 +689,7 @@ CI_KIT_COMMIT=$(git rev-parse HEAD) node gce/bake/bake.mjs     # default commit:
 The Cloud Run job `ci-kit-bake` runs the same script as `ci-kit-launcher@`, at main's head, with the `gce.json` it was
 deployed with (not main's: a placement change reaches the bake through `gce/deploy.sh bake`): `gce/deploy.sh bake`
 deploys it, and `gce/deploy.sh bake-schedule` adds the weekly run (Sunday 18:00 UTC). To run it now:
-`gcloud run jobs execute ci-kit-bake --region=us-central1 --project=ssfskim-ci-kit`. The first ready image,
+`gcloud run jobs execute ci-kit-bake --region=us-central1 --project=ssfskim-ci-pool`. The first ready image,
 `ci-kit-runner-20261016-100502-b4fc88e2`, was baked from the Mac (2026-10-16, 12.5 min: builder 8 min, image 1 min,
 smoke 2.5 min).
 
@@ -833,14 +848,14 @@ Actions UI renders the notice as an annotation. `gh run view <run> -R SSFSKIM/ci
 setup output. MAWS on its default declaration is an equivalent matching-image proof.
 
 Capture VM console evidence while the VM exists: on GCE, `gcloud compute instances get-serial-port-output
-<runner-name> --zone=<zone> --project=ssfskim-ci-kit`; on EC2, `aws ec2 get-console-output --instance-id <id>
+<runner-name> --zone=<zone> --project=ssfskim-ci-pool`; on EC2, `aws ec2 get-console-output --instance-id <id>
 --latest --region us-east-2 --profile ci-kit-ops` (the API's `Output` is base64). GCE's retained Cloud Logging
 query is documented below. Correlate each VM to the Actions runner name, not just its image generation; EC2
 instances have `ci-kit-alloc=<runner-name without ci-kit-ec2->`. A provider image becoming ready proves its
 smoke, not a job's hash comparison: retain both the console and Actions evidence.
 
 **Hourly declaration check (GCE and EC2).** `ci-kit-bake-check` runs the same source as the bake, with
-`CI_KIT_BAKE_IF_STALE=1`, as `ci-kit-launcher@ssfskim-ci-kit.iam.gserviceaccount.com`. Its timeout is the bake's
+`CI_KIT_BAKE_IF_STALE=1`, as `ci-kit-launcher@ssfskim-ci-pool.iam.gserviceaccount.com`. Its timeout is the bake's
 (60 minutes plus 15 per placement of the `gce.json` it is deployed with, 180 at eight, plus 165 per configured EC2
 account). The GCE share must stay under `STALE_MS` (6 h since 2026-11-28, so nineteen placements at most) or a running bake's VMs look
 stale to the next one. `ci-kit-bake-check-hourly` invokes it at minute 23 of every hour,
@@ -887,12 +902,12 @@ Proof, under the bake's own identity (the check runs in Cloud Run, never `node .
 1. Merge a ci-kit-sandbox default-branch change from `apt: [cowsay]` to `apt: [cowsay, hello]`, leaving the rest of
    its config intact. Record that commit. Let the hourly schedule fire; do not manually dispatch a bake. To test only
    invocation/IAM ahead of the timed proof, `gcloud scheduler jobs run ci-kit-bake-check-hourly --location=us-central1
-   --project=ssfskim-ci-kit` invokes the same job as Scheduler's service account.
+   --project=ssfskim-ci-pool` invokes the same job as Scheduler's service account.
 2. List the execution and read its log (set `EXECUTION` to that execution's short name):
    ```
-   gcloud run jobs executions list --job=ci-kit-bake-check --region=us-central1 --project=ssfskim-ci-kit
+   gcloud run jobs executions list --job=ci-kit-bake-check --region=us-central1 --project=ssfskim-ci-pool
    gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="ci-kit-bake-check" AND labels."run.googleapis.com/execution_name"="'"$EXECUTION"'"' \
-     --project=ssfskim-ci-kit --freshness=2h --order=asc --format='value(textPayload)'
+     --project=ssfskim-ci-pool --freshness=2h --order=asc --format='value(textPayload)'
    ```
    Expect `bake: stale SSFSKIM/ci-kit-sandbox on gce: <old> -> <new>` and the EC2 equivalent, then
    `bake <run>: kit ..., only the stale gce, ec2/<account>`, the normal smoke/real-job records, and
@@ -900,7 +915,7 @@ Proof, under the bake's own identity (the check runs in Cloud Run, never `node .
    provider it found current is absent from both lines and its newest image must be the one it had before). Both
    newest ready images must carry `<new>` (not just a successful execution):
    ```
-   gcloud compute images list --project=ssfskim-ci-kit \
+   gcloud compute images list --project=ssfskim-ci-pool \
      --filter='family=ci-kit-runner AND status=READY AND labels.ci-kit=gce-image AND labels.ci-kit-ready=true' \
      --sort-by='~creationTimestamp' --limit=1 --format='json(name,labels)'
    aws ec2 describe-images --owners self --profile ci-kit-ops --region us-east-2 \
@@ -916,9 +931,9 @@ Proof, under the bake's own identity (the check runs in Cloud Run, never `node .
 **Checking for leftovers.**
 
 ```
-gcloud compute images list --project=ssfskim-ci-kit --filter='family=ci-kit-runner' --format='table(name,status,labels)'
-gcloud compute instances list --project=ssfskim-ci-kit --filter='labels.ci-kit:*'
-gcloud compute disks list --project=ssfskim-ci-kit --filter='labels.ci-kit:*'
+gcloud compute images list --project=ssfskim-ci-pool --filter='family=ci-kit-runner' --format='table(name,status,labels)'
+gcloud compute instances list --project=ssfskim-ci-pool --filter='labels.ci-kit:*'
+gcloud compute disks list --project=ssfskim-ci-pool --filter='labels.ci-kit:*'
 ```
 
 **The boot** (spec M3). Job VMs boot without cloud-init. Its network stages were ordered before `sysinit.target`,
@@ -950,9 +965,9 @@ keeps the job VMs' git watchdog records (lines carrying `git watchdog`: a dozen 
 reading them is under [Using the pool from a repo](#using-the-pool-from-a-repo)), and base converges an older
 filter to it. To read a
 deleted VM's boot, remove the exclusion
-(`gcloud logging sinks update _Default --remove-exclusions=ci-kit-serial-console --project=ssfskim-ci-kit`), rerun
+(`gcloud logging sinks update _Default --remove-exclusions=ci-kit-serial-console --project=ssfskim-ci-pool`), rerun
 the job, then read it with
-`gcloud logging read 'logName="projects/ssfskim-ci-kit/logs/serialconsole.googleapis.com%2Fserial_port_1_output" AND resource.labels.instance_id="<id>"' --project=ssfskim-ci-kit`.
+`gcloud logging read 'logName="projects/ssfskim-ci-pool/logs/serialconsole.googleapis.com%2Fserial_port_1_output" AND resource.labels.instance_id="<id>"' --project=ssfskim-ci-pool`.
 A VM whose runner never came online needs none of this: the launcher logs its console's tail (The launcher, step 3).
 
 **The job VM.** At boot, `ci-kit-gce-job.service` runs `gce/vm/job.mjs`: it drops the job container's TCP and UDP
@@ -1023,8 +1038,8 @@ connect; a `sitecustomize.py` that filters `socket.getaddrinfo` to `AF_INET`, on
 `CLOUDSDK_PYTHON_SITEPACKAGES=1`, gets it through. `launcher` builds from the checkout (Cloud Build, buildpacks) and records its commit as
 `CI_KIT_COMMIT`; the service reads its configs from main whatever commit it runs, so a config change needs no
 deploy. To pause the launcher: `gcloud scheduler jobs pause ci-kit-launcher-tick --location=us-central1
---project=ssfskim-ci-kit` (and `resume`). Its logs: `gcloud run services logs read ci-kit-launcher
---region=us-central1 --project=ssfskim-ci-kit`; each tick logs one line with what it launched, deleted and
+--project=ssfskim-ci-pool` (and `resume`). Its logs: `gcloud run services logs read ci-kit-launcher
+--region=us-central1 --project=ssfskim-ci-pool`; each tick logs one line with what it launched, deleted and
 finalized, the gce.json commit it ran (`config`), its GitHub budget, when it started (`started`) and when it sent its
 first insert (`firstInsert`, null when it launched nothing), what asked for it (`trigger`: `scheduled` when the
 minute tick is among its requests, else `requested`) and how many requests it served (`requests`).
@@ -1157,8 +1172,8 @@ placements (`no cap` where it finds none), and the disk and all-regions ones (Cl
 does not list them), from a checkout:
 
 ```
-jq -r '[.placements[].region]|unique[]' pool/config/gce.json | while read -r r; do gcloud compute regions describe $r --project=ssfskim-ci-kit --format=json | jq -c --arg r $r '[.quotas[]|select(.metric|test("^(INSTANCES|IN_USE_ADDRESSES|SSD_TOTAL_GB)$"))|{(.metric):.limit}]|add+{region:$r}'; done
-quota() { curl -4 -s -H "Authorization: Bearer $(gcloud auth print-access-token)" -H 'x-goog-user-project: ssfskim-ci-kit' "https://cloudquotas.googleapis.com/v1/projects/ssfskim-ci-kit/locations/global/services/compute.googleapis.com/quotaInfos/$1"; }
+jq -r '[.placements[].region]|unique[]' pool/config/gce.json | while read -r r; do gcloud compute regions describe $r --project=ssfskim-ci-pool --format=json | jq -c --arg r $r '[.quotas[]|select(.metric|test("^(INSTANCES|IN_USE_ADDRESSES|SSD_TOTAL_GB)$"))|{(.metric):.limit}]|add+{region:$r}'; done
+quota() { curl -4 -s -H "Authorization: Bearer $(gcloud auth print-access-token)" -H 'x-goog-user-project: ssfskim-ci-pool' "https://cloudquotas.googleapis.com/v1/projects/ssfskim-ci-pool/locations/global/services/compute.googleapis.com/quotaInfos/$1"; }
 quota CPUS-PER-VM-FAMILY-per-project-region | node --input-type=module -e 'import fs from "node:fs"; import { familyLimits, familyOf } from "./gce/launcher/room.mjs"; const pairs = JSON.parse(fs.readFileSync("pool/config/gce.json", "utf8")).placements.flatMap((p) => Object.values(p.machines).map((m) => `${p.region}|${familyOf(m)}`)); const got = familyLimits(JSON.parse(fs.readFileSync(0, "utf8")), [...new Set(pairs)].map((k) => k.split("|"))); for (const k of new Set(pairs)) console.log(k, got[k] ?? "no cap");'
 for q in HDB-TOTAL-GB-per-project-region CPUS-ALL-REGIONS-per-project; do quota $q | jq -c --slurpfile c pool/config/gce.json '.dimensionsInfos[]|select(.details.value!=null)|select(.dimensions.region as $d|$d==null or ([$c[0].placements[].region]|index($d)))|{d:.dimensions,v:.details.value,at:.applicableLocations}'; done
 ```
@@ -1302,7 +1317,7 @@ dispatch again). Two failed executions in an hour mail the owner (`ci-kit EC2 gu
 covers a launcher deployed without `/guard` and a call that times out (the job's deadline is 180 s, a cold call's
 bounded path 140 s).
 Pausing the launcher's tick does not pause this trigger: `gcloud scheduler jobs pause ci-kit-pool-guard
---location=us-central1 --project=ssfskim-ci-kit` does.
+--location=us-central1 --project=ssfskim-ci-pool` does.
 
 Each configured account, disabled ones included, gets an independent `ubuntu-latest` matrix leg;
 an absent file yields none, invalid config fails discovery, and one leg's failure does not cancel the others.

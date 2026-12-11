@@ -162,7 +162,7 @@ test('a reconciled operation\'s own error is the walk\'s: a quota learned throug
     quota: memory,
   });
   assert.deepEqual(result.tried.map((t) => [t.zone, t.outcome, t.metric]), [['us-west4-a', 'quota', 'IN_USE_ADDRESSES'], ['us-central1-a', 'created', undefined]]);
-  assert.deepEqual(memory, [{ provider: 'gce', account: 'ssfskim-ci-kit', region: 'us-west4', vcpus: 4 }], 'an address quota binds the region, not the family');
+  assert.deepEqual(memory, [{ provider: 'gce', account: 'ssfskim-ci-pool', region: 'us-west4', vcpus: 4 }], 'an address quota binds the region, not the family');
 });
 
 test('a race row names its original and the demand that started it, apart from the job its VM ran', () => {
@@ -237,7 +237,7 @@ test('the daily line counts refusals, slow inserts, on-demand VMs and races by w
 });
 
 // As Cloud Monitoring answers a day's NAT query aggregated to one point per region (recorded 2026-10-21).
-const natSeries = (region, value) => ({ resource: { type: 'nat_gateway', labels: { project_id: 'ssfskim-ci-kit', region } }, points: [{ value: { int64Value: String(value) } }] });
+const natSeries = (region, value) => ({ resource: { type: 'nat_gateway', labels: { project_id: 'ssfskim-ci-pool', region } }, points: [{ value: { int64Value: String(value) } }] });
 
 test('a day of Cloud NAT: GiB processed (both ways) at $0.045 and address-hours at $0.005, per region', () => {
   const nat = natDay({
