@@ -130,9 +130,11 @@ The pool moved there from `ssfskim-ci-kit` on 2026-12-11, after that project's b
 project's stack is left as it was. Its Scheduler jobs could not be paused while its billing was closed, since that API
 refuses every call then. If its billing returns, pause `ci-kit-launcher-tick`, `ci-kit-pool-guard`,
 `ci-kit-bake-weekly` and `ci-kit-bake-check-hourly` there at once: its launcher would otherwise tick beside this one.
-Failing back means resuming them, deploying with `CI_KIT_PROJECT=ssfskim-ci-kit`, and running `gce/deploy.sh app-hook`
-there. A move to another project
-follows the same order: deploy every part with `CI_KIT_PROJECT` set, bake, then `launcher-schedule`, then `app-hook`.
+A move between projects, failing back included, is the procedure under "A second stack, in another project" below.
+Failing back runs it the other way, every command with `CI_KIT_PROJECT=ssfskim-ci-kit`, since a bare command now acts
+on this project: pause the four jobs here first (two launchers must never tick at once), then move the EC2 trust back
+(`CI_KIT_PROJECT=ssfskim-ci-kit ec2/setup.sh`: the `ci-kit-ec2-*` roles trust only this project's launcher identity),
+then resume the old project's four jobs, then `CI_KIT_PROJECT=ssfskim-ci-kit gce/deploy.sh app-hook`.
 Ledger rows carry their project as `account`, and a non-final row of another account keeps its reservation, so the
 move waits until every row of the old account is final. A project under an organization needs two things the old one
 did not. First, the deploying account needs `roles/run.admin` and `roles/pubsub.admin` beside `roles/editor`, which
