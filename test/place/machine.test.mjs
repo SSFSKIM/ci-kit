@@ -92,7 +92,7 @@ test('of many watchers starting at once, one runs; and none beside one that has 
 test('a lock is its owner\'s: nobody else ends it, and it ends with a killed one', { skip: process.platform !== 'darwin' }, async (t) => {
   const path = join(temp(t), 'x.lock');
   const files = new URL('../../place/files.mjs', import.meta.url).href;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', `import { tryLock } from ${JSON.stringify(files)}; console.log(tryLock(${JSON.stringify(path)}) !== null); setInterval(() => {}, 1000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `import { tryLock } from ${JSON.stringify(files)}; console.log(tryLock(${JSON.stringify(path)}) !== null); setTimeout(() => {}, 30_000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
   t.after(() => child.kill('SIGKILL'));
   const held = await new Promise((done) => child.stdout.once('data', (chunk) => done(String(chunk).trim())));
   assert.equal(held, 'true');

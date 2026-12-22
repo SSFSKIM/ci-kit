@@ -61,21 +61,23 @@ export async function consider(command, { cwd, owner = null, asker = process.pid
       ...job, peak_mb: Math.max(job.mb, estimateFor(job.kind, repoAt(job.cwd || '/')?.name ?? null, { observed }).peak_mb),
     }));
 
-    // Every job is charged once. An admitted one that is running is charged as running; and this command's own, when it
-    // started before it could be weighed, is not charged against itself: what it holds is given back.
-    const before = store.readJson('admitted.json', []);
-    const covered = new Set();
-    const admitted = before.filter((call) => {
-      const job = startedBy(call, running.filter((r) => !covered.has(r)));
-      if (job) covered.add(job);
-      return !job && Date.now() - call.at < ADMITTED_MS;
-    });
+    // Every job is charged once. This command's own, when it started before it could be weighed, is not charged against
+    // itself: what it holds is given back. It is told apart first, so that no older call's admission can claim it. An
+    // admitted job that is running is charged as running, and one not seen by ADMITTED_MS no longer counts.
     const call = { owner, began: calledAt(procs, asker, owner), kinds: [...new Set(heavy.map((job) => whole(job.kind)))] };
-    const own = started ? startedBy(call, running.filter((r) => !covered.has(r))) : undefined;
+    const own = started ? startedBy(call, running) : undefined;
     if (own) {
       running = running.filter((job) => job !== own);
       machine = { ...machine, available_mb: machine.available_mb + own.mb };
     }
+    const before = store.readJson('admitted.json', []);
+    const covered = new Set();
+    const admitted = before.filter((earlier) => {
+      if (Date.now() - earlier.at >= ADMITTED_MS) return false;
+      const job = startedBy(earlier, running.filter((r) => !covered.has(r)));
+      if (job) covered.add(job);
+      return !job;
+    });
 
     const settle = (mini) => {
       for (const job of heavy) job.decision = decide({ estimate: job.estimate, machine, running, admitted, offers: job.offers, mini, kept, limits: LIMITS });

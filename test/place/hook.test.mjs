@@ -28,13 +28,13 @@ const until = async (what) => {
 };
 
 // The hook with a stand-in for Node, which notes each call (its arguments, whether its input is a file, the input) and
-// answers, once the file `go` is there if `held`.
+// answers, once the file `go` is there if `held`. Held, it ends by itself: with the test's directory, or in 30 s.
 function rig(t, mode, { held = false } = {}) {
   const dir = temp(t);
   mkdirSync(join(dir, 'bin'));
   mkdirSync(join(dir, 'ran'));
   script(join(dir, 'bin', 'node'), `out="${dir}/ran/$$"; { echo "\${*:2}"; if [[ -f /dev/stdin ]]; then echo file; else echo pipe; fi; cat; } >"$out.tmp"; mv "$out.tmp" "$out.call"
-${held ? `until [[ -e "${dir}/go" ]]; do sleep 0.1; done` : ''}
+${held ? `for ((i = 0; i < 300; i++)); do [[ -d "${dir}/ran" && ! -e "${dir}/go" ]] || break; sleep 0.1; done` : ''}
 echo answer`);
   // Linux has the same tool under another name
   if (process.platform !== 'darwin') script(join(dir, 'bin', 'lockf'), 'exec flock -n -E 75 "$5" "${@:6}"');
@@ -207,6 +207,18 @@ test('nor is it charged again to the next decision: not admitted when seen runni
   const next = await consider('tsc -p .', { cwd: dir, owner: 5, store, admit: true, enforces: all, read: room(2400, [...observed(4600), proc(5, 1, 1, 1, 'claude')]) });
   assert.equal(next.heavy[0].decision.reason.budget_mb, 1300);
   assert.deepEqual(store.readJson('admitted.json'), []);
+});
+
+test('an older call that was never seen running does not claim the job of this one, and an expired one counts for nothing', async (t) => {
+  const dir = temp(t);
+  const store = openStore(dir);
+  const weigh = async (age) => {
+    store.writeJson('admitted.json', [{ owner: 7, began: 900, kinds: ['typecheck'], at: Date.now() - age, peak_mb: 4700 }]);
+    const found = await consider('tsc -p .', { cwd: dir, owner: 7, asker: 21, started: true, admit: true, store, read: room(7000, observed(0)) });
+    return [place(found), found.running.length, store.readJson('admitted.json').length];
+  };
+  assert.deepEqual(await weigh(10_000), ['wait', 0, 1]); // still on its way, beside this one
+  assert.deepEqual(await weigh(100_000), ['here', 0, 0]);
 });
 
 test('the mini is asked only when nothing cheaper answers', async (t) => {
