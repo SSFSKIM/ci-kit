@@ -12,13 +12,21 @@ LC_ALL=C
 
 mode=observe
 settings=${CI_KIT_PLACEMENT:-$HOME/.config/ci-kit/placement}
-if [[ -r $settings ]]; then
+if [[ -f $settings && -r $settings ]]; then
   while read -r key value _; do [[ $key != mode ]] || mode=$value; done <"$settings"
 fi
 [[ $mode != off ]] || exit 0
 
-input=$(cat)
+# Read without starting a program: a subshell reading in blocks. `read -d ''` is a little cheaper on 1 KB, but takes a
+# system call a byte from a pipe: over a second for 200 KB on a loaded Mac, against a tenth of one.
+input=$(</dev/stdin) 2>/dev/null || input=$(cat)
 command=${input#*\"tool_input\"}
+# First a plain search for the names, which settles most commands: the pattern after it takes 2 ms a KB.
+case $command in
+  *tsc* | *tsgo* | *pyright* | *mypy* | *eslint* | *vitest* | *jest* | *mocha* | *pytest* | *playwright* | *webpack* | *rollup* | *build* | *electron-* | *remotion*) ;;
+  *swift* | *cargo* | *ninja* | *make* | *ctest* | *'go '* | *gradle* | *ffmpeg* | *manim* | *npm* | *npx* | *yarn* | *bun* | *--test*) ;;
+  *) exit 0 ;;
+esac
 # A tool's name as a word of its own, in JSON text, where a newline is a backslash and an n. The generic ones (make, go,
 # next, swift) only with what makes them a build; package managers always, since their scripts may be anything. The
 # classifier reads the rest: this only has to let every candidate through, and few others.
@@ -27,11 +35,29 @@ named='(tsc|tsgo|vue-tsc|pyright|mypy|eslint|vitest|jest|mocha|pytest|webpack|ro
 paired='((playwright|bun) +test|node [^;|&]*--test|(electron-)?vite +build|next +build|electron-forge +[a-z]|swift(-[a-z]+)? +(build|test|run)|cargo +[+a-z]|cmake +--build|go +(build|test|vet|run|install)|remotion +[a-z]|(npm|pnpm|yarn|bun|npx) +[a-z-])'
 [[ $command =~ $before($named|$paired) ]] || exit 0
 
-node=$(command -v node) || for node in /opt/homebrew/bin/node /usr/local/bin/node "$HOME"/.nvm/versions/node/*/bin/node; do [[ ! -x $node ]] || break; done
+node=node
+if ! command -v node >/dev/null; then
+  for node in /opt/homebrew/bin/node /usr/local/bin/node "$HOME"/.nvm/versions/node/*/bin/node; do [[ ! -x $node ]] || break; done
+fi
 cli=${BASH_SOURCE[0]%/*}/../place/cli.mjs
+state=${CI_KIT_PLACEMENT_STATE:-$HOME/.local/state/ci-kit/placement}
+
+# Weighs the command, unless three others are being weighed on this machine: then it is counted and runs undecided, since
+# a burst of agents must not become a burst of Node processes. The slots are kernel locks, gone with whoever held them.
+# The event goes over a pipe: this bash backs <<< with a file, and a command can hold credentials.
+weigh() {
+  [[ -d $state ]] || (umask 077 && mkdir -p "$state") || return
+  printf '%s' "$input" | {
+    for slot in 1 2 3; do
+      lockf -k -s -t 0 "$state/slot.$slot.lock" "$node" "$cli" hook "$mode" "$PPID"
+      (($? == 75)) || exit 0 # 75: the slot is taken
+    done
+    printf '{"at":%s000}\n' "$(date +%s)" >>"$state/dropped.jsonl"
+  }
+}
 if [[ $mode == enforce ]]; then
-  "$node" "$cli" hook "$PPID" <<<"$input" 2>/dev/null
+  weigh 2>/dev/null
 else
-  (trap '' HUP; "$node" "$cli" hook "$PPID" <<<"$input" >/dev/null 2>&1 &)
+  { trap '' HUP; weigh; } </dev/null >/dev/null 2>&1 &
 fi
 exit 0

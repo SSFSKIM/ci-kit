@@ -2,11 +2,13 @@
 // mini's answer; and jobs followed to their end.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { heavyJobs, miniRoom, parseVmStat, rates, readMini, readProcesses } from '../../place/machine.mjs';
 import { LIMITS } from '../../place/estimate.mjs';
+import { tryLock } from '../../place/files.mjs';
 import { openStore } from '../../place/store.mjs';
 import { follow, watch, watching } from '../../place/watch.mjs';
 
@@ -66,7 +68,7 @@ test('the watcher records ended jobs, leaves when there are none, and runs alone
   const store = openStore(temp(t));
   const looks = [table, table, []];
   let clock = 1000;
-  const options = { every: 0, idle: 50, note: async () => {}, now: () => (clock += 10), read: async () => looks.shift() ?? [] };
+  const options = { every: 100, idle: 50, note: async () => {}, now: () => (clock += 10), read: async () => looks.shift() ?? [] };
   const first = watch(store, options);
   assert.equal(watching(store), true);
   assert.equal(await watch(store, options), false);
@@ -75,18 +77,46 @@ test('the watcher records ended jobs, leaves when there are none, and runs alone
   assert.deepEqual(store.readLog('observed.jsonl').map(({ kind, peak_mb }) => [kind, peak_mb]), [['rust', 1400], ['unit-file', 600]]);
 });
 
+test('of many watchers starting at once, one runs; and none beside one that has only just taken its place', async (t) => {
+  const store = openStore(temp(t));
+  const rest = { every: 50, idle: 1000, note: async () => {}, read: async () => [] };
+  const ran = await Promise.all(Array.from({ length: 6 }, () => watch(store, rest)));
+  assert.deepEqual(ran.filter(Boolean), [true]);
+  const release = store.lock('watch.lock'); // it has written nothing: the file is empty
+  assert.equal(readFileSync(join(store.dir, 'watch.lock' + (process.platform === 'darwin' ? '' : '.held')), 'utf8'), '');
+  assert.deepEqual([watching(store), await watch(store, rest)], [true, false]);
+  release();
+  assert.equal(watching(store), false);
+});
+
+test('a lock is its owner\'s: nobody else ends it, and it ends with a killed one', { skip: process.platform !== 'darwin' }, async (t) => {
+  const path = join(temp(t), 'x.lock');
+  const files = new URL('../../place/files.mjs', import.meta.url).href;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `import { tryLock } from ${JSON.stringify(files)}; console.log(tryLock(${JSON.stringify(path)}) !== null); setInterval(() => {}, 1000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => child.kill('SIGKILL'));
+  const held = await new Promise((done) => child.stdout.once('data', (chunk) => done(String(chunk).trim())));
+  assert.equal(held, 'true');
+  assert.deepEqual([tryLock(path), tryLock(path)], [null, null]);
+  child.kill('SIGKILL');
+  await new Promise((done) => child.once('exit', done));
+  const release = tryLock(path);
+  assert.notEqual(release, null);
+  assert.equal(tryLock(path), null);
+  release();
+});
+
 test('the mini: its reservations, its running job and its load each close it; an answer it cannot read does too', () => {
   const says = (quiet, jobs, load) => miniRoom(`quiet=${quiet}\njobs=${jobs}\nload={ ${load} 3.00 3.00 }\ncores=10\n`, LIMITS);
-  assert.deepEqual(says('', 0, '4.10'), { room: true, why: 'has room' });
-  assert.equal(says('quiet window 2026-12-22T01:00Z 2026-12-22T02:00Z x', 0, '1.00').why, 'is reserved now');
-  assert.equal(says('', 1, '1.00').why, 'is running a job');
-  assert.equal(says('', 0, '80.00').why, 'is at load 80');
-  assert.equal(miniRoom('', LIMITS).room, false);
+  assert.deepEqual(says('', 0, '4.10'), { room: true, code: 'ready' });
+  assert.deepEqual(says('quiet window 2026-12-22T01:00Z 2026-12-22T02:00Z x', 0, '1.00'), { room: false, code: 'reserved' });
+  assert.equal(says('', 1, '1.00').code, 'running');
+  assert.equal(says('', 0, '80.00').code, 'loaded');
+  assert.equal(miniRoom('', LIMITS).code, 'unreadable');
 });
 
 test('the mini\'s state is asked for once a minute at most', async (t) => {
   const store = openStore(temp(t));
-  const state = { room: true, why: 'has room' };
+  const state = { room: true, code: 'ready' };
   store.writeJson('mini.json', { host: 'mini', at: Date.now(), state });
   assert.deepEqual(await readMini('mini', store, LIMITS), state);
 });

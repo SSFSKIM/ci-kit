@@ -3,10 +3,21 @@ import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { cpus, loadavg } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { classifyProcess } from './classify.mjs';
 
-const run = promisify(execFile);
+// A tool's output, or a rejection past `timeout`. What is still running when this process leaves is killed with it.
+const children = new Set();
+process.on('exit', () => children.forEach((child) => child.kill('SIGKILL')));
+const run = (file, args, { timeout, input = '' }) => new Promise((done, fail) => {
+  const child = execFile(file, args, { timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => {
+    children.delete(child);
+    if (err) fail(err);
+    else done(stdout);
+  });
+  children.add(child);
+  child.stdin?.on('error', () => {});
+  child.stdin?.end(input);
+});
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -36,7 +47,7 @@ export function rates(before, after) {
 
 // One reading, kept beside the two before it for the next decision's rates.
 export async function noteMachine(store) {
-  const reading = { ...parseVmStat((await run('vm_stat')).stdout), at: Date.now() };
+  const reading = { ...parseVmStat(await run('vm_stat', [], { timeout: 5000 })), at: Date.now() };
   const earlier = store.readJson('machine.json', []);
   store.writeJson('machine.json', [...earlier, reading].slice(-3));
   return { reading, earlier };
@@ -59,8 +70,7 @@ export async function readMachine(store) {
 const CLT_PYTHON = '/Library/Developer/CommandLineTools/usr/bin/python3';
 
 export async function readProcesses() {
-  const { stdout } = await run(existsSync(CLT_PYTHON) ? CLT_PYTHON : '/usr/bin/python3', ['-I', '-S', here('./procs.py')], { maxBuffer: 64 * 1024 * 1024, timeout: 10_000 });
-  return JSON.parse(stdout);
+  return JSON.parse(await run(existsSync(CLT_PYTHON) ? CLT_PYTHON : '/usr/bin/python3', ['-I', '-S', here('./procs.py')], { timeout: 10_000 }));
 }
 
 // The heavy jobs in a process table: each topmost heavy process with everything under it.
@@ -106,16 +116,16 @@ printf 'load=%s\\n' "$(sysctl -n vm.loadavg)"
 printf 'cores=%s\\n' "$(sysctl -n hw.ncpu)"
 `;
 
-// The mini's answer -> { room, why }. Its reserved windows (mac/hooks/quiet.sh) hold whatever its load says.
+// The mini's answer -> { room, code }. Its reserved windows (mac/hooks/quiet.sh) hold whatever its load says.
 export function miniRoom(text, limits) {
   const field = (name) => new RegExp(`^${name}=(.*)$`, 'm').exec(text)?.[1];
   const load = Number(/[\d.]+/.exec(field('load') ?? '')?.[0]);
   const cores = Number(field('cores'));
-  if (field('quiet') === undefined || !(cores > 0) || Number.isNaN(load)) return { room: false, why: 'gave no readable state' };
-  if (field('quiet') !== '') return { room: false, why: 'is reserved now' };
-  if (Number(field('jobs')) > 0) return { room: false, why: 'is running a job' };
-  if (load > (limits.load_per_core * cores) / 2) return { room: false, why: `is at load ${Math.round(load)}` };
-  return { room: true, why: 'has room' };
+  if (field('quiet') === undefined || !(cores > 0) || Number.isNaN(load)) return { room: false, code: 'unreadable' };
+  if (field('quiet') !== '') return { room: false, code: 'reserved' };
+  if (Number(field('jobs')) > 0) return { room: false, code: 'running' };
+  if (load > (limits.load_per_core * cores) / 2) return { room: false, code: 'loaded' };
+  return { room: true, code: 'ready' };
 }
 
 // One ssh of at most 3 s a minute for the whole machine, a failure remembered like an answer. The mini needs nothing
@@ -123,12 +133,9 @@ export function miniRoom(text, limits) {
 export async function readMini(host, store, limits) {
   const cached = store.readJson('mini.json', null);
   if (cached?.host === host && Date.now() - cached.at < MINI_AGE) return cached.state;
-  const state = await new Promise((done) => {
-    const child = execFile('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', host, 'bash -s'], { timeout: 3000 }, (err, stdout) =>
-      done(err ? { room: false, why: 'did not answer in 3 s' } : miniRoom(stdout, limits)));
-    child.stdin.on('error', () => {});
-    child.stdin.end(readFileSync(here('../mac/hooks/quiet.sh'), 'utf8') + MINI_SCRIPT);
-  });
+  const question = readFileSync(here('../mac/hooks/quiet.sh'), 'utf8') + MINI_SCRIPT;
+  const state = await run('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', host, 'bash -s'], { timeout: 3000, input: question })
+    .then((answer) => miniRoom(answer, limits), () => ({ room: false, code: 'unreachable' }));
   store.writeJson('mini.json', { host, at: Date.now(), state });
   return state;
 }

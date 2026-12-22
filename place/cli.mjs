@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Where this machine's heavy jobs should run (docs/placement.md).
 //
-//   node place/cli.mjs hook [<owner pid>]   the PreToolUse hook's work: the event on stdin, an answer only to refuse
+//   node place/cli.mjs hook <mode> <owner pid>   for hooks/place.sh: the event on stdin, an answer only to refuse
 //   node place/cli.mjs check '<command>'    what it would say about a command, run from the current directory
 //   node place/cli.mjs status               settings, this machine's state, the jobs on it, the mini's state
 //   node place/cli.mjs report [<hours>]     what was decided in the last hours (24), and what jobs were seen to take
@@ -9,53 +9,56 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { consider } from './consider.mjs';
-import { advice } from './decide.mjs';
+import { advice, explain, MINI } from './decide.mjs';
 import { estimateFor, LIMITS } from './estimate.mjs';
 import { heavyJobs, readMachine, readMini, readProcesses } from './machine.mjs';
 import { findRepo } from './repo.mjs';
 import { enforces, openStore, readSettings } from './store.mjs';
 import { watch, watching } from './watch.mjs';
 
-// The hook's own limit, past which the command runs undecided. While a session waits it is inside hooks.json's 10 s;
-// in the background, a machine too busy to answer sooner is worth hearing from.
+// How long the hook looks for an answer before the command runs undecided: inside hooks.json's 10 s while a session
+// waits; longer in the background, where a machine too busy to answer sooner is worth hearing from.
 const DEADLINE = { enforce: 9000, observe: 60_000 };
 
+// The logs hold nothing written in a command, nor any error's message, which can quote one (docs/placement.md).
+const ERRORS = ['SyntaxError', 'TypeError', 'RangeError', 'ReferenceError'];
 function noteError(error) {
+  const code = [error?.code, error?.name].find((c) => ERRORS.includes(c) || /^E[A-Z0-9_]{2,40}$/.test(c)) ?? 'other';
   try {
-    openStore().append('errors.jsonl', { at: Date.now(), error: String(error?.stack ?? error).slice(0, 2000) });
+    openStore().append('errors.jsonl', { at: Date.now(), code });
   } catch { /* nowhere to say it */ }
 }
+const id = (value) => (/^[\w-]{1,100}$/.test(value) ? value : null);
 
-async function hook(owner) {
-  const settings = readSettings();
-  const limit = DEADLINE[settings.mode] ?? DEADLINE.enforce;
+// mode: how hooks/place.sh called it, enforce when the command waits for the answer
+async function hook(mode, owner) {
   setTimeout(() => {
-    noteError(`no decision in ${limit} ms`);
+    noteError({ code: 'EDEADLINE' });
     process.exit(0);
-  }, limit).unref();
+  }, DEADLINE[mode]).unref();
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
   const event = JSON.parse(input);
   const command = event.tool_input?.command;
-  if (typeof command !== 'string' || settings.mode === 'off') return;
+  if (typeof command !== 'string') return;
+  const settings = readSettings();
   const store = openStore();
-  const started = Date.now();
-  const found = await consider(command, { cwd: event.cwd ?? process.cwd(), owner, store, host: settings.mini, admit: true });
-  if (!found) return;
-  const enforced = enforces(settings, found.repo);
-  const elsewhere = found.heavy.filter((job) => job.decision.place !== 'here');
-  const refused = enforced && elsewhere.length > 0;
-  // The command's text stays out of the log, since it can hold secrets: the tool call's id finds it in the transcript.
-  store.append('decisions.jsonl', {
-    at: started, ms: Date.now() - started, session: event.session_id, call: event.tool_use_id, mode: enforced ? 'enforce' : 'observe', refused,
-    ...(found.override === null ? {} : { override: found.override }),
-    machine: found.machine, running: found.running.map(({ kind, mb, peak_mb }) => ({ kind, mb, peak_mb })),
-    jobs: found.heavy.map(({ kind, tool, repo, estimate, decision }) => ({ kind, tool, repo, ...estimate, ...decision })),
+  const at = Date.now();
+  const found = await consider(command, {
+    cwd: event.cwd ?? process.cwd(), owner, started: mode !== 'enforce', enforces: (repo) => mode === 'enforce' && enforces(settings, repo), store, host: settings.mini, admit: true,
   });
-  if (!refused && !watching(store)) spawn(process.execPath, [fileURLToPath(import.meta.url), 'watch'], { detached: true, stdio: 'ignore', cwd: '/' }).unref();
+  if (!found) return;
+  const { heavy, machine, running, kept, refused } = found;
+  store.rotate('dropped.jsonl'); // hooks/place.sh only adds to it
+  store.append('decisions.jsonl', {
+    at, ms: Date.now() - at, session: id(event.session_id), call: id(event.tool_use_id), mode, refused, kept, machine,
+    running: running.map(({ kind, mb, peak_mb }) => ({ kind, mb, peak_mb })),
+    jobs: heavy.map(({ repo, kind, tool, enforced, estimate, decision: { place, reason, mini } }) => ({ repo, kind, tool, enforced, ...estimate, place, reason, ...(mini && { mini }) })),
+  });
   if (refused) {
-    process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: advice(elsewhere) } }));
-  }
+    const text = advice(heavy.filter((job) => job.enforced && job.decision.place !== 'here'));
+    process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: text } }));
+  } else if (!watching(store)) spawn(process.execPath, [fileURLToPath(import.meta.url), 'watch'], { detached: true, stdio: 'ignore', cwd: '/' }).unref();
 }
 
 const pad = (rows) => {
@@ -71,8 +74,8 @@ async function check(command) {
   const found = await consider(command, { cwd: process.cwd(), store: openStore(), host: readSettings().mini });
   if (!found) return console.log('no heavy job in it');
   console.log(`machine: ${describe(found.machine)}`);
-  for (const { kind, tool, estimate, decision } of found.heavy) {
-    console.log(`${kind} (${tool}): ${estimate.peak_mb} MB, ${estimate.cores} cores, ${estimate.seconds} s (${estimate.seen} seen) -> ${decision.place}${decision.command ? `: ${decision.command}` : ''} (${decision.why})`);
+  for (const { repo, kind, tool, estimate, decision } of found.heavy) {
+    console.log(`${repo ?? '-'} ${kind} (${tool}): ${estimate.peak_mb} MB, ${estimate.cores} cores, ${estimate.seconds} s (${estimate.seen} seen) -> ${decision.place}${decision.command ? `: ${decision.command}` : ''} (${explain(decision)})`);
   }
 }
 
@@ -83,7 +86,7 @@ async function status() {
   const jobs = heavyJobs(procs);
   console.log(`mode: ${settings.mode}${settings.repos.length > 0 ? ` (only ${settings.repos.join(', ')})` : ''}`);
   console.log(`machine: ${describe(machine)}`);
-  if (settings.mini) console.log(`mini: ${(await readMini(settings.mini, store, LIMITS)).why}`);
+  if (settings.mini) console.log(`mini: ${MINI[(await readMini(settings.mini, store, LIMITS)).code]}`);
   console.log(`watcher: ${watching(store) ? 'running' : 'not running'}`);
   console.log(jobs.length === 0 ? 'heavy jobs: none' : pad([['pid', 'kind', 'tool', 'MB', 'peak MB', 'CPU s', 'repo'],
     ...jobs.map((job) => [job.pid, job.kind, job.tool, job.mb, job.peak_mb, Math.round(job.cpu), findRepo(job.cwd || '/')?.name ?? '-'])]));
@@ -103,8 +106,11 @@ function report(hours) {
     }
   }
   const refused = decisions.filter((entry) => entry.refused).length;
-  const kept = decisions.filter((entry) => entry.override !== undefined).length;
+  const kept = decisions.filter((entry) => entry.kept).length;
+  const dropped = store.readLog('dropped.jsonl').filter((entry) => entry.at >= since).length;
+  const errors = store.readLog('errors.jsonl').filter((entry) => entry.at >= since).length;
   console.log(`${decisions.length} heavy commands in ${hours} h: ${refused} refused, ${kept} kept here by the agent, the rest ran as they were`);
+  if (dropped + errors > 0) console.log(`not decided, so run as they were: ${dropped} candidates dropped while others were being weighed, ${errors} that failed or took too long`);
   if (byKind.size > 0) console.log(pad([['kind', ...places], ...[...byKind].sort().map(([kind, row]) => [kind, ...places.map((p) => row[p])])]));
   const observed = store.readLog('observed.jsonl');
   const groups = Map.groupBy(observed.filter((job) => job.at >= since), (job) => `${job.repo ?? '-'} ${job.kind}`);
@@ -118,10 +124,10 @@ function report(hours) {
   }
 }
 
-const [verb, argument] = process.argv.slice(2);
+const [verb, argument, owner] = process.argv.slice(2);
 if (verb === 'hook') {
   // Nothing that goes wrong here may cost a session its command: no output and exit 0 let it run.
-  hook(Number(argument) || null).catch(noteError).finally(() => process.exit(0));
+  hook(argument === 'enforce' ? 'enforce' : 'observe', Number(owner) || null).catch(noteError).finally(() => process.exit(0));
 } else if (verb === 'check' && argument) await check(argument);
 else if (verb === 'status') await status();
 else if (verb === 'report') report(Number(argument) || 24);

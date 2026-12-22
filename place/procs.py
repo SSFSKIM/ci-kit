@@ -27,7 +27,7 @@ count = lib.proc_listallpids(None, 0)
 pids = (ctypes.c_int * (count + 200))()
 count = lib.proc_listallpids(pids, ctypes.sizeof(pids))
 
-bsd = (ctypes.c_uint32 * 34)()  # struct proc_bsdinfo: ppid is word 4, uid word 5, pbi_start_tvsec bytes 120 to 128
+bsd = (ctypes.c_uint32 * 34)()  # struct proc_bsdinfo: ppid is word 4, uid word 5, the start time words 30 (s) and 32 (us)
 usage = (ctypes.c_uint64 * 64)()  # struct rusage_info_v4, after its 16-byte uuid
 paths = ctypes.create_string_buffer(2352)  # struct proc_vnodepathinfo: the cwd's path is at byte 152
 args = ctypes.create_string_buffer(1 << 20)
@@ -57,7 +57,7 @@ for pid in pids[:count]:
     out.append({
         "pid": pid,
         "ppid": bsd[4],
-        "start": bsd[30] | bsd[31] << 32,
+        "start": (bsd[30] | bsd[31] << 32) + bsd[32] / 1e6,
         "mb": round(usage[9] / 1048576),
         "peak_mb": round(usage[30] / 1048576),
         "cpu": round((usage[2] + usage[3] + usage[12] + usage[13]) * TICK, 1),

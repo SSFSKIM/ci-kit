@@ -3,12 +3,14 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { readRegular } from './files.mjs';
 import { parseShell } from './shell.mjs';
 
 const DATA = JSON.parse(readFileSync(new URL('./tools.json', import.meta.url), 'utf8'));
 const { tools: TOOLS, max_files: MAX_FILES } = DATA;
 const REMOTE = new Set(DATA.remote);
 const DEPTH = 4; // scripts calling scripts, sh -c inside sh -c
+const MAX_TEXT = 1024 * 1024; // all the text read for one command: a script that calls itself twice must not take minutes
 
 // Programs that run the command after them: the options of theirs that take a value, and how many plain words come first.
 const WRAPPERS = {
@@ -18,7 +20,7 @@ const WRAPPERS = {
   taskpolicy: { values: ['-c', '-t', '-l', '-d', '-g'] }, stdbuf: { values: ['-i', '-o', '-e'] }, sudo: { values: ['-u', '-g'] },
   arch: { values: ['-e'] }, xargs: { values: ['-n', '-P', '-I', '-L', '-d', '-s', '-E'] }, xcrun: { values: ['--sdk', '-sdk', '--toolchain'] },
   lockf: { values: ['-t'], words: 1 }, flock: { values: ['-w', '-E'], words: 1 }, npx: { values: ['-p', '--package'] },
-  pnpx: {}, bunx: {}, uvx: { values: ['--from', '--with', '-p', '--python'] }, 'nice-run': {},
+  pnpx: {}, bunx: {}, uvx: { values: ['--from', '--with', '-p', '--python'] },
 };
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash']);
 const MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
@@ -34,6 +36,9 @@ const skipOptions = (words, from, values = []) => {
 
 const expandPath = (path, env) =>
   path.replace(/^~(?=\/|$)/, homedir()).replace(/\$(?:\{(\w+)\}|(\w+))/g, (all, a, b) => env[a ?? b] ?? all);
+
+// A few files, or tests inside them (a.py::test): not a directory, nor a pattern the shell or the tool would widen.
+const fewFiles = (words) => words.length > 0 && words.length <= MAX_FILES && words.every((word) => /\.\w+(?:::.*|:\d+)?$/.test(word) && !/[*?{]/.test(word.replace(/\$\{\w+\}/g, '')));
 
 function toolJob(name, args) {
   const tool = Object.hasOwn(TOOLS, name) ? TOOLS[name] : undefined;
@@ -56,11 +61,38 @@ function toolJob(name, args) {
       if (tool.options?.includes(args[i])) i++;
       else if (!args[i].startsWith('-') && !['run', 'related', 'watch'].includes(args[i]) && !/^\d+$/.test(args[i])) files.push(args[i]);
     }
-    // a file, a test inside it (a.py::test) or a vitest name filter; not a directory, a glob or a variable
-    if (files.length > 0 && files.length <= MAX_FILES && files.every((f) => /\.\w+(?:::.*|:\d+)?$/.test(f) && !f.includes('*'))) kind = tool.file_kind;
+    if (fewFiles(files)) kind = tool.file_kind;
   }
   return { kind, tool: name };
 }
+
+// A runtime and what it was given, read the same way from a command and from a running process, since what is seen of
+// one kind of job is what the next of that kind is expected to take. -> { job }, or { script, args } still to be read
+const NODE_VALUES = ['-r', '--require', '--import', '--loader', '--experimental-loader', '--env-file', '-C', '--conditions'];
+const NODE_TEST_VALUES = [...NODE_VALUES, '--test-name-pattern', '--test-skip-pattern', '--test-reporter', '--test-reporter-destination', '--test-concurrency', '--test-timeout', '--test-shard'];
+function runtimeJob(name, args) {
+  if (name === 'bun') {
+    if (args[0] !== 'test') return null;
+    return { job: { kind: fewFiles(plainWords(args.slice(1), ['-t', '--test-name-pattern', '--timeout', '--preload', '-r'])) ? 'unit-file' : 'unit', tool: 'bun test' } };
+  }
+  if (name === 'node' || name === 'tsx') {
+    const at = skipOptions(args, 0, NODE_VALUES);
+    const own = args.slice(0, at); // node's options, not the script's
+    if (own.includes('--test')) return { job: { kind: fewFiles(plainWords(args, NODE_TEST_VALUES)) ? 'unit-file' : 'unit', tool: 'node --test' } };
+    if (own.some((word) => ['-e', '--eval', '-p', '--print'].includes(word))) return { job: null };
+    return { script: args[at], args: args.slice(at + 1) };
+  }
+  if (/^(?:python|pypy)[\d.]*$/i.test(name)) {
+    for (let i = 0; i < args.length && args[i].startsWith('-'); i += ['-X', '-W'].includes(args[i]) ? 2 : 1) {
+      if (args[i] === '-m') return { job: toolJob(args[i + 1], args.slice(i + 2)) };
+      if (args[i] === '-c') return { job: null };
+    }
+    const at = skipOptions(args, 0, ['-X', '-W']);
+    return { script: args[at], args: args.slice(at + 1) };
+  }
+  return null;
+}
+const plainWords = (args, values) => args.filter((word, i) => !word.startsWith('-') && !values.includes(args[i - 1]));
 
 // The words of one simple command -> its jobs. ctx: { cwd, env, depth, offers } and what it learns along the way.
 function wordsJobs(words, ctx, stdin) {
@@ -73,9 +105,10 @@ function wordsJobs(words, ctx, stdin) {
   const args = words.slice(1);
   const deeper = (extra) => ({ ...ctx, depth: ctx.depth + 1, ...extra });
 
-  const alias = ctx.aliases?.[path.replace(/^\.\//, '')];
+  const { aliases, remote } = ctx.toolsAt?.(ctx.cwd) ?? {};
+  const alias = aliases?.[path.replace(/^\.\//, '')];
   if (alias) return toolJob(alias, args) ? [{ ...toolJob(alias, args), cwd: ctx.cwd }] : [];
-  if (REMOTE.has(name) || ctx.remote?.includes(path.replace(/^\.\//, ''))) return [];
+  if (REMOTE.has(name) || remote?.includes(path.replace(/^\.\//, ''))) return [];
 
   if (Object.hasOwn(WRAPPERS, name)) {
     const { values, words: plain = 0, stop } = WRAPPERS[name];
@@ -97,23 +130,11 @@ function wordsJobs(words, ctx, stdin) {
   if (name === 'uv' || name === 'poetry' || name === 'pdm' || name === 'rye') {
     return args[0] === 'run' ? wordsJobs(args.slice(1 + skipOptions(args.slice(1), 0, ['--with', '--python', '-p', '--extra', '--group', '--project', '--directory', '--with-requirements'])), deeper()) : [];
   }
-  if (/^(?:python|pypy)[\d.]*$/.test(name) || (path.startsWith('$') && args[0] === '-m')) {
-    const m = args.indexOf('-m');
-    if (m >= 0 && args.slice(0, m).every((word) => word.startsWith('-'))) return found(toolJob(args[m + 1], args.slice(m + 2)), ctx);
-    if (args.includes('-c')) return [];
-    return wrappedJobs(args.slice(skipOptions(args, 0, ['-X', '-W']) + 1), ctx);
-  }
-  if (name === 'node' || name === 'tsx') {
-    if (args.includes('--test')) {
-      const files = args.filter((word) => !word.startsWith('-'));
-      return found({ kind: files.length > 0 && files.length <= MAX_FILES && files.every((f) => !f.includes('*')) ? 'unit-file' : 'unit', tool: 'node --test' }, ctx);
-    }
-    if (args.includes('-e') || args.includes('--eval') || args.includes('-p')) return [];
-    const at = skipOptions(args, 0, ['-r', '--require', '--import', '--loader']);
-    if (args[at] === undefined) return [];
-    const script = basename(args[at]).replace(/\.[cm]?js$/, '');
-    const job = toolJob(script, args.slice(at + 1));
-    return job ? found(job, ctx) : wrappedJobs(args.slice(at + 1), ctx);
+  const runtime = runtimeJob(path.startsWith('$') && args[0] === '-m' ? 'python' : name, args); // $PY -m pytest
+  if (runtime) {
+    if (runtime.script === undefined) return found(runtime.job, ctx);
+    const job = toolJob(scriptTool(runtime.script), runtime.args);
+    return job ? found(job, ctx) : wrappedJobs(runtime.args, ctx);
   }
   if (Object.hasOwn(TOOLS, name)) return found(toolJob(name, args), ctx);
   if (/\.(?:sh|bash|zsh)$/.test(name)) return scriptJobs(words, ctx);
@@ -165,7 +186,7 @@ function managerJobs(name, args, ctx) {
   const inner = { ...ctx, cwd, depth: ctx.depth + 1 };
   if (verb === undefined) return [];
   if (['exec', 'x', 'dlx'].includes(verb)) return wordsJobs(rest.slice(skipOptions(rest, 0, ['-p', '--package'])), inner);
-  if (name === 'bun' && verb === 'test') return found({ kind: rest.some((word) => /\.\w+$/.test(word)) ? 'unit-file' : 'unit', tool: 'bun test' }, inner);
+  if (name === 'bun' && verb === 'test') return found(runtimeJob('bun', ['test', ...rest]).job, inner);
   let script = verb;
   let extra = rest;
   if (verb === 'run' || verb === 'run-script') {
@@ -199,6 +220,8 @@ function packageScript(cwd, script, ctx) {
 }
 
 function textJobs(text, ctx) {
+  ctx.budget.left -= text.length;
+  if (ctx.budget.left < 0) return [];
   const jobs = [];
   let { cwd } = ctx;
   const written = new Map(ctx.written); // scripts this very command writes: `cat > x.sh <<E … E; bash x.sh`
@@ -215,47 +238,34 @@ function textJobs(text, ctx) {
   return jobs;
 }
 
-const readSmall = (path) => {
-  try {
-    const text = readFileSync(path, 'utf8');
-    return text.length <= 256 * 1024 ? text : null;
-  } catch {
-    return null;
-  }
-};
-
-// -> [{ kind, tool, cwd }], in the order the command names them. aliases ({ program: tool }) and remote ([program]) are
-// the repo's own words (place/repo.mjs).
-export function classify(command, { cwd = process.cwd(), env = process.env, readText = readSmall, aliases, remote } = {}) {
-  return textJobs(command, { cwd, env, readText, aliases, remote, depth: 0 });
+// -> [{ kind, tool, cwd }], in the order the command names them. toolsAt: a directory -> the words of the
+// repo there, { aliases: { program: tool }, remote: [program] } (place/repo.mjs).
+export function classify(command, { cwd = process.cwd(), env = process.env, readText = readRegular, toolsAt } = {}) {
+  return textJobs(command, { cwd, env, readText, toolsAt, depth: 0, budget: { left: MAX_TEXT } });
 }
 
 // `# place:here <why>` in the command: the agent keeps the job on this machine. A comment changes nothing the command
-// does, nor what a permission rule sees it run. -> the reason, '' when none is given, or null
-export function overrideOf(command) {
-  if (!command.includes('place:here')) return null;
-  for (const comment of parseShell(command).comments) {
-    const m = /^place:here\b\s*(.*)$/.exec(comment);
-    if (m) return m[1].trim();
-  }
-  return null;
-}
+// does, nor what a permission rule sees it run. The reason is for whoever reads the command, and goes nowhere else.
+export const keptHere = (command) => command.includes('place:here') && parseShell(command).comments.some((comment) => /^place:here\b/.test(comment));
 
 // One process of the process table (its argv) -> the heavy tool it is, or null. No shells: their children show up themselves.
 export function classifyProcess(argv) {
-  if (argv.length === 0 || SHELLS.has(basename(argv[0]).replace(/^-/, ''))) return null;
+  if (argv.length === 0) return null;
+  if (argv.length > 1 && argv.slice(1).every((word) => word === '')) return null; // a title written over the arguments
   const name = basename(argv[0]);
-  let at = 0;
-  if (name === 'node' || /^python[\d.]*$/i.test(name)) {
-    if (argv[1] === '-m') at = 2;
-    else at = skipOptions(argv, 1, ['-r', '--require', '--import', '--loader', '-X', '-W']);
-    if (name === 'node' && argv.includes('--test')) return { kind: 'unit', tool: 'node --test' };
-  }
-  if (argv[at] === undefined) return null;
-  let tool = basename(argv[at]).replace(/\.[cm]?js$/, '');
-  // a package's cli.js is named after the package
-  if (tool === 'cli') tool = /\/node_modules\/@?([^/]+)\/(?:.*\/)?cli\.[cm]?js$/.exec(argv[at].slice(argv[at].lastIndexOf('/node_modules/')))?.[1] ?? tool;
-  return toolJob(TOOL_FILES[tool] ?? tool, argv.slice(at + 1));
+  const args = argv.slice(1);
+  if (SHELLS.has(name.replace(/^-/, ''))) return null;
+  const runtime = runtimeJob(name, args);
+  if (!runtime) return toolJob(processTool(name), args);
+  return runtime.script === undefined ? runtime.job ?? null : toolJob(processTool(scriptTool(runtime.script)), runtime.args);
 }
-// a tool whose file is not named after it
-const TOOL_FILES = { 'swift-build': 'swiftc', 'swift-test': 'swiftc', 'py.test': 'pytest', 'cargo-clippy': 'rustc' };
+
+// The tool a script is: by its name, or for a package's cli.js by the package's.
+function scriptTool(path) {
+  const name = basename(path).replace(/\.[cm]?js$/, '');
+  if (name !== 'cli') return name;
+  return /\/node_modules\/@?([^/]+)\/(?:.*\/)?cli\.[cm]?js$/.exec(path.slice(path.lastIndexOf('/node_modules/')))?.[1] ?? name;
+}
+
+// swift build runs a program of another name
+const processTool = (name) => ({ 'swift-build': 'swiftc', 'swift-test': 'swiftc', 'py.test': 'pytest' })[name] ?? name;

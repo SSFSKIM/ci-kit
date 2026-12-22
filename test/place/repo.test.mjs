@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { findRepo, offersFor, repoTools, repoWords } from '../../place/repo.mjs';
@@ -97,20 +97,26 @@ test('settings: observe unless told otherwise, enforce everywhere or in the repo
   assert.deepEqual(readSettings(path), { mode: 'observe', repos: [], mini: null });
 });
 
-test('one decision at a time; a lock left behind, or held too long, stops nobody', async (t) => {
-  const dir = temp(t);
-  const store = openStore(dir);
+test('a remote that carries a token gives a name without it', (t) => {
+  const dir = join(temp(t), 'here');
+  execFileSync('git', ['init', '-q', dir]);
+  for (const [url, name] of [['https://u:s3cret@host.example/o/r.git', 'o/r'], ['https://s3cret@host.example/r.git', 'here'], ['ssh://git@host.example:22/o/r', 'o/r']]) {
+    git(dir, 'config', 'remote.origin.url', url);
+    assert.equal(findRepo(dir).name, name, url);
+  }
+});
+
+test('one decision at a time, and no answer rather than a second one beside it', async (t) => {
+  const store = openStore(temp(t));
   const order = [];
   const slow = store.locked(async () => {
     order.push('a');
-    await new Promise((done) => setTimeout(done, 60));
+    await assert.rejects(store.locked(() => order.push('never'), { patience: 40 }), { code: 'EBUSY' });
     order.push('b');
   });
   await store.locked(() => order.push('c'));
   await slow;
   assert.deepEqual(order, ['a', 'b', 'c']);
-  mkdirSync(join(dir, 'lock'));
-  assert.equal(await store.locked(() => 'went on', { patience: 40 }), 'went on');
-  utimesSync(join(dir, 'lock'), 1, 1);
-  assert.equal(await store.locked(() => 'took it'), 'took it');
+  await assert.rejects(store.locked(() => { throw new Error('x'); }), /x/);
+  assert.equal(await store.locked(() => 'free again'), 'free again');
 });

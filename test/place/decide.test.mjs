@@ -1,7 +1,7 @@
 // place/decide.mjs: where a job runs, over machine readings that include the ones of 2026-12-22 (docs/placement.md).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { advice, decide } from '../../place/decide.mjs';
+import { advice, decide, explain } from '../../place/decide.mjs';
 import { estimateFor, KINDS, LIMITS } from '../../place/estimate.mjs';
 
 const machine = (available_mb, decompress_mb_s, load, swapout_mb_s = 0) => ({ available_mb, decompress_mb_s, swapout_mb_s, load, cores: 10 });
@@ -9,8 +9,8 @@ const calm = machine(9000, 20, 6);
 const est = (kind) => estimateFor(kind, 'o/r');
 const linux = { linux: 'ci-gate --gates static' };
 const mac = { mini: 'ci-gate --gates app', 'hosted-mac': 'ci-gate --gates app-hosted' };
-const ready = { room: true, why: 'has room' };
-const reserved = { room: false, why: 'is reserved now' };
+const ready = { room: true, code: 'ready' };
+const reserved = { room: false, code: 'reserved' };
 
 const table = [
   // what, machine, kind, more, place
@@ -31,7 +31,7 @@ const table = [
   ['or was not read', machine(1000, 20, 6), 'app', { offers: mac }, 'hosted-mac'],
   ['a hosted Mac is never chosen where Linux serves', machine(1000, 20, 6), 'unit', { offers: { ...mac, ...linux }, mini: reserved }, 'linux'],
   ['no other place: wait', machine(1000, 20, 6), 'app', { offers: { mini: 'x' }, mini: reserved }, 'wait'],
-  ['the agent keeps it here', machine(1000, 1300, 144), 'typecheck', { offers: linux, override: 'needs this profile' }, 'here'],
+  ['the agent keeps it here', machine(1000, 1300, 144), 'typecheck', { offers: linux, kept: true }, 'here'],
 ];
 for (const [what, state, kind, more, place] of table) {
   test(what, () => assert.equal(decide({ estimate: est(kind), machine: state, limits: LIMITS, ...more }).place, place));
@@ -44,6 +44,15 @@ test('jobs already running are charged what they have still to grow, and admitte
   assert.equal(room({ running: [{ mb: peak_mb, peak_mb }] }), 'here'); // its memory is already out of what is available
   assert.equal(room({ running: [{ mb: 0, peak_mb: 6000 }] }), 'wait');
   assert.equal(room({ admitted: [{ peak_mb: 6000 }] }), 'wait');
+});
+
+test('a decision is codes and numbers; the words are explain()\'s', () => {
+  const at = (state, more) => decide({ estimate: est('app'), machine: state, limits: LIMITS, ...more });
+  assert.deepEqual(at(machine(1000, 1300.4, 144.2), { offers: mac, mini: reserved }), {
+    place: 'hosted-mac', command: 'ci-gate --gates app-hosted', reason: { code: 'paging', mb_s: 1300, load: 144 }, mini: 'reserved',
+  });
+  assert.equal(explain(at(machine(1000, 20, 6), { offers: { mini: 'x' } })), 'it can give nothing; the mini was not asked');
+  assert.deepEqual(at(machine(1000, 20, 6), { kept: true }).reason, { code: 'memory', budget_mb: 0, others: 0, kept: true });
 });
 
 test('the answer names the need, the reason, the place, the command and the way to stay', () => {

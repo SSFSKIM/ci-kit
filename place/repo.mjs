@@ -1,20 +1,15 @@
 // What a repo says about its own jobs: its name, and the command it offers for each kind of job in each place.
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { classify } from './classify.mjs';
+import { readRegular } from './files.mjs';
 
 export const PLACEMENT_FILE = '.github/ci-kit-placement.yml';
 export const PLACES = ['linux', 'mini', 'hosted-mac'];
 const LANE_PLACE = { hosted: 'linux', pool: 'linux', mac: 'mini', 'hosted-macos': 'hosted-mac' };
 
-const read = (path) => {
-  try {
-    return readFileSync(path, 'utf8');
-  } catch {
-    return null;
-  }
-};
+const read = (path) => readRegular(path);
 const isMapping = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // The worktree holding `cwd` -> { top, name }, read from git's files rather than by starting git. name: owner/repo from
@@ -35,7 +30,8 @@ export function findRepo(cwd) {
         if (common) git = resolve(git, common);
       }
       const origin = /\[remote "origin"\][^[]*?\burl\s*=\s*(\S+)/.exec(read(join(git, 'config')) ?? '')?.[1];
-      const name = /[:/]([^/:]+\/[^/]+?)(?:\.git)?\/?$/.exec(origin ?? '')?.[1];
+      // plain names only: a URL can carry a token, and the name is logged
+      const name = /[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(origin ?? '')?.[1];
       return { top: dir, name: name ?? basename(dirname(git)) };
     }
     if (dirname(dir) === dir) return null;
@@ -66,7 +62,7 @@ export function repoWords(top) {
   for (const gate of Array.isArray(gates) ? gates : []) {
     const place = LANE_PLACE[gate?.lane ?? 'hosted'];
     if (typeof gate?.run !== 'string' || typeof gate.name !== 'string' || !place) continue;
-    for (const kind of new Set(classify(gate.run, { cwd: top, env: {}, aliases }).map((job) => job.kind))) {
+    for (const kind of new Set(classify(gate.run, { cwd: top, env: {}, toolsAt: () => ({ aliases }) }).map((job) => job.kind))) {
       if (kind.endsWith('-file')) continue; // it runs those files, not the ones the agent has in mind
       ((byKind[kind] ??= {})[place] ??= []).push(gate.name);
     }
