@@ -1,0 +1,25 @@
+{
+  "about": "What a job of each kind takes before this machine has seen one of its repo's: the most memory it holds at once (peak_mb), the cores it keeps busy and how long it runs. `measured` ones were read off a large TypeScript application on 2026-12-22; the others are guesses, on the high side. Three observed jobs of a repo and kind replace them (place/estimate.mjs).",
+  "kinds": {
+    "typecheck": { "peak_mb": 4700, "cores": 1.5, "seconds": 90, "measured": true },
+    "lint": { "peak_mb": 3000, "cores": 1.2, "seconds": 120 },
+    "lint-file": { "peak_mb": 1500, "cores": 1.2, "seconds": 30 },
+    "unit": { "peak_mb": 3000, "cores": 6, "seconds": 240 },
+    "unit-file": { "peak_mb": 300, "cores": 1.5, "seconds": 20, "measured": true },
+    "e2e": { "peak_mb": 2500, "cores": 3, "seconds": 300 },
+    "bundle": { "peak_mb": 2500, "cores": 2, "seconds": 60 },
+    "app": { "peak_mb": 4000, "cores": 2, "seconds": 240, "measured": true },
+    "swift": { "peak_mb": 2500, "cores": 4, "seconds": 180 },
+    "rust": { "peak_mb": 2500, "cores": 6, "seconds": 120 },
+    "native": { "peak_mb": 4000, "cores": 8, "seconds": 300 },
+    "render": { "peak_mb": 800, "cores": 4, "seconds": 60 }
+  },
+  "limits": {
+    "reserve_mb": 1000,
+    "decompress_mb_s": 600,
+    "swapout_mb_s": 100,
+    "load_per_core": 10,
+    "small_mb": 800,
+    "small_cpu_s": 60
+  }
+}
