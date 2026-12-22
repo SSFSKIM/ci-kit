@@ -19,7 +19,7 @@ fi
 
 # Read without starting a program: a subshell reading in blocks. `read -d ''` is a little cheaper on 1 KB, but takes a
 # system call a byte from a pipe: over a second for 200 KB on a loaded Mac, against a tenth of one.
-input=$(</dev/stdin) 2>/dev/null || input=$(cat)
+{ input=$(</dev/stdin); } 2>/dev/null || input=$(cat)
 command=${input#*\"tool_input\"}
 # First a plain search for the names, which settles most commands: the pattern after it takes 2 ms a KB.
 case $command in
