@@ -72,9 +72,11 @@ if [[ ${1:-} == --computeruse ]]; then
   # Computer-use processes by executable name. `ps -c` prints each name in full; pgrep and ps's ucomm see the kernel's
   # 16-character name, where SkyComputerUseService is SkyComputerUseSe. Names only: a cua runtime's node and node_repl
   # run in every session with the plugin loaded, and ci-kit's own cursor-park starts with neither prefix.
+  # cua-serve-asleep is a cua server whose session has called no tool, replaced by a small waiter: it drives nothing.
   if table=$(LC_ALL=C ps -axco pid=,comm= 2>/dev/null); then
     LC_ALL=C awk '
       { name=$0; if (!sub(/^ *[0-9]+ +/, "", name)) { bad=1; next }; rows++ }
+      name == "cua-serve-asleep" { next }
       name == "SkyComputerUseService" || index(name, "CUAService") || substr(name, 1, 3) == "cua" { found[name]=1 }
       END {
         for (name in found) { i=++n; while (i > 1 && names[i-1] > name) { names[i]=names[i-1]; i-- }; names[i]=name }

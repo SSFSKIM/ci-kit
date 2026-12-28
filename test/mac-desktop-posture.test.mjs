@@ -346,7 +346,7 @@ test('posture logging failures do not hide stdout or mask the sweep outcome', ()
 });
 
 test('computer-use processes are named once each, in byte order, by executable name alone', () => {
-  const processes = `${idle}  612 SkyComputerUseService\n  700 cua-sandbox-golden\n  701 cua-sandbox-golden\n  702 cua-driver\n  800 com.openai.sky.CUAService\n`;
+  const processes = `${idle}  612 SkyComputerUseService\n  699 cua-serve-asleep\n  700 cua-sandbox-golden\n  701 cua-sandbox-golden\n  702 cua-driver\n  800 com.openai.sky.CUAService\n`;
   const run = fixture({ processes }).run('end');
   assert.equal(run.status, 0, run.stderr);
   const line = 'ci-kit desktop (end): frontmost=Terminal display=2560x1440@2x remote=none hid_idle_s=600 load=1.52/1.37/1.29 computeruse=SkyComputerUseService,com.openai.sky.CUAService,cua-driver,cua-sandbox-golden';
