@@ -350,7 +350,8 @@ ci-kit desktop (end): frontmost=Google Chrome display=2560x1440@1x remote=none h
 - `computeruse`: the distinct names of running computer-use processes, comma-separated in byte order (a list too long
   for the line ends in `+N more`), or `none`. A name counts when it is `SkyComputerUseService` (Codex and ChatGPT
   computer use; cua drives the desktop through it too), contains `CUAService`, or starts with `cua` (`cua-driver`,
-  `cua-sandbox-golden`). The read is non-root `ps -axco pid=,comm=`, which prints each executable's name in full and
+  `cua-sandbox-golden`), except `cua-serve-asleep`, the small waiter a cua server that has done nothing leaves in its
+  place. The read is non-root `ps -axco pid=,comm=`, which prints each executable's name in full and
   never its path; `pgrep` and `ps -o ucomm` see the kernel's 16-character name, where `SkyComputerUseService` is
   `SkyComputerUseSe`. A cua runtime's `node` and `node_repl`, which every session with the cua plugin loaded keeps, and
   ci-kit's own `cursor-park` are not counted. A failed, timed-out, empty or unrecognized read gives `unknown` unless it
